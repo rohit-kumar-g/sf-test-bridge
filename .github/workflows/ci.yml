@@ -40,11 +40,24 @@ jobs:
         shell: bash
         run: |
           node -e "
-            const m = require('./extension/manifest.json'), p = require('./mcp-server/package.json');
+            const m = require('./extension/manifest.json'), p = require('./mcp-server/package.json'), r = require('./package.json');
             if (m.manifest_version !== 3) throw new Error('manifest_version must be 3');
-            if (m.version !== p.version) throw new Error('extension ' + m.version + ' and server ' + p.version + ' versions differ');
+            if (m.version !== p.version || r.version !== p.version) throw new Error('versions differ: extension ' + m.version + ', server ' + p.version + ', package ' + r.version);
             console.log('version', p.version);
           "
       - name: Test
         working-directory: mcp-server
         run: npm test
+      - name: Package check
+        if: matrix.node == 22
+        run: node tools/check-package.mjs
+      - name: Package smoke test (install the tarball, run the command)
+        if: matrix.node == 22 && matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/proj" && cd "$RUNNER_TEMP/proj" && npm init -y > /dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP"/sf-test-bridge-*.tgz
+          npx --no-install sf-test-bridge --version
+          BROWSER_BRIDGE_EXTENSION_DIR="$RUNNER_TEMP/ext" npx --no-install sf-test-bridge extension
+          test -f "$RUNNER_TEMP/ext/manifest.json"

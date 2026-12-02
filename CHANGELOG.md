@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The extension and the MCP server share one version number.
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- **Plans and plan mode**, for rechecks and regressions. A plan is a set of fixed test cases, saved once (written by the agent, or promoted from the passed steps of an earlier run with `browser_plan action=from_run`) and locked as a version. `browser_plan action=run` runs every case exactly as saved and compares each case with the last run that ran it: newly failing, fixed, still failing, flaky.
+  - Fresh test data each run: `{{run}}`, `{{stamp}}`, `{{today+N}}` in step text; `save: "opp"` keeps the Id of the record a step created, for `{{opp}}` / `{{opp.url}}` later; `cleanup` steps always run after the case.
+  - A step whose command could not act (element not found, timeout) is retried once; a wrong result is never retried.
+  - Every planned case is listed in the run from the start, in a folder named after its caseId; cases not run show as untested.
+  - Each case needs at least one checked result (`expect`), so "passed" never means only "the clicks worked".
+- **Plan mode** per Claude session: only planned steps can act on the page; reading stays allowed. Switch it in the extension popup (the button next to each session), set the mode of new sessions in Settings, or let the agent switch it with `browser_plan action=mode`.
+- **Dashboard** button in the extension popup: starts the evidence dashboard if needed and opens it.
+- Dashboard: a **Plans** page (versions, cases, steps, runs), plan badges, each step's expected result, and what changed since the previous run.
+
+### Fixed
+- Evidence runs no longer lose or duplicate cases when several windows or agents write to the same run at once ([#6](https://github.com/rohit-kumar-g/sf-test-bridge/issues/6)): every update of `run.json` and `case.json` holds a lock file. A reviewer's result saved in the dashboard while a test runs is kept.
+- Run totals are worked out from the case files when read, instead of a stored copy that went stale.
+
+## [0.4.0] - 2026-11-15
+
+### Added
+- **npm package.** `npx -y sf-test-bridge` runs the MCP server: `claude mcp add --scope user browser -- npx -y sf-test-bridge` (on Windows `cmd /c npx -y sf-test-bridge`). No clone or path needed.
+- `npx -y sf-test-bridge extension` copies the browser extension to `~/.sf-test-bridge/extension` for **Load unpacked**, and says whether it was installed or updated.
+- `npx -y sf-test-bridge <command>` runs the command line (`doctor`, `charter`, `debuglog setup`, …); `--help` and `--version`.
+
+### Changed
+- Installed from npm, evidence and the raw traffic log are kept in `~/.sf-test-bridge/` (the npm cache is cleared from time to time). Running from a git checkout keeps `evidence/` and `mcp-server/logs/`.
+- `browser_doctor` says how to update the extension when it was installed from npm.
+- The README's quick start uses npm; installing from source is still described.
+
+### Fixed
+- `sf_verify_change` found no changes when the project was opened through another path to the same folder: a Windows short (8.3) name, a junction, a symlink or a `subst` drive.
+
 ## [0.3.0] - 2026-11-15
 
 ### Added
@@ -33,6 +64,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - First public release: MCP server, Chrome/Edge extension and evidence dashboard. Claude reads pages as text, fills fields by label, runs test cases in one call and saves annotated screenshots as test evidence.
 
+[0.4.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rohit-kumar-g/sf-test-bridge/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 // Every action shows its outcome, so a click that did not take effect is visible.
-const OK_TEXT = { approval: (m) => (m.approve ? 'Approved.' : 'Denied.'), setOrgType: (m) => `Org type: ${m.type || 'detected from the address'}.`, prodWrites: (m) => (m.minutes ? `Writes allowed for ${m.minutes} min.` : 'Writes in production stopped.'), orgConsent: (m) => (m.allow ? 'Allowed.' : 'Revoked.') };
+const OK_TEXT = { approval: (m) => (m.approve ? 'Approved.' : 'Denied.'), setOrgType: (m) => `Org type: ${m.type || 'detected from the address'}.`, prodWrites: (m) => (m.minutes ? `Writes allowed for ${m.minutes} min.` : 'Writes in production stopped.'), orgConsent: (m) => (m.allow ? 'Allowed.' : 'Revoked.'), setLaneMode: (m) => (m.mode === 'plan' ? 'Plan mode on.' : 'Explore mode on.'), setDefaultMode: (m) => (m.mode === 'plan' ? 'New sessions start in plan mode.' : 'New sessions start in explore mode.'), openDashboard: () => 'Dashboard opened.' };
 const bg = async (msg) => {
   let r;
   try { r = await chrome.runtime.sendMessage(msg); } catch (e) { r = { error: e.message }; }
@@ -132,12 +132,20 @@ async function render() {
     const mode = !l.agent ? '' : l.brief ? (l.brief.data === 'write' ? ' · may write' : ' · read-only') : ' · no brief (read-only)';
     info.textContent = `${l.tabs} tab${l.tabs === 1 ? '' : 's'} · ${l.busy ? 'working' : l.idleMin ? `idle ${l.idleMin} min` : 'active'}${mode}`;
     if (l.brief) info.title = `Brief: ${l.brief.target}\nOrg: ${l.brief.org}`;
+    // explore / plan mode: a pill that switches it
+    const planOn = l.mode?.mode === 'plan';
+    const modeBtn = document.createElement('button');
+    modeBtn.className = `pill${planOn ? ' plan' : ''}`;
+    modeBtn.textContent = planOn ? 'Plan mode' : 'Explore';
+    modeBtn.title = `${planOn ? `Plan mode: Claude runs only saved test plans. Turned on by ${l.mode.by === 'agent' ? 'Claude' : 'you'}${l.mode.reason ? ` (${l.mode.reason})` : ''}.` : 'Explore mode: Claude decides the steps.'}\nClick to switch.`;
+    modeBtn.hidden = !l.agent;
+    modeBtn.onclick = async () => { await bg({ cmd: 'setLaneMode', id: l.id, mode: planOn ? 'explore' : 'plan' }); render(); };
     const end = document.createElement('button');
     end.className = 'small';
     end.textContent = 'End';
     end.title = s.closeOnEnd ? 'End this session and close its tabs' : 'End this session; its tabs stay open';
     end.onclick = async () => { await bg({ cmd: 'endLane', id: l.id }); render(); };
-    li.append(sw, name, info, end);
+    li.append(sw, name, modeBtn, info, end);
     lanes.append(li);
   }
   if (!s.sessions?.length) {
@@ -245,6 +253,7 @@ async function render() {
   if (document.activeElement !== $('laneIdleMin')) $('laneIdleMin').value = s.laneIdleMin ?? 30;
 
   if (document.activeElement !== $('openMode')) $('openMode').value = s.openMode;
+  if (document.activeElement !== $('defaultMode')) $('defaultMode').value = s.defaultMode || 'explore';
   if (document.activeElement !== $('port')) $('port').value = s.port;
 
   // keep what the user is typing; fill only when not being edited
@@ -645,6 +654,8 @@ $('closeOnEnd').onchange = saveLaneOptions;
 $('saveLane').onclick = saveLaneOptions;
 $('reconnect').onclick = async () => { await bg({ cmd: 'reconnect' }); setTimeout(render, 600); };
 $('openMode').onchange = (e) => bg({ cmd: 'setOpenMode', value: e.target.value });
+$('defaultMode').onchange = (e) => bg({ cmd: 'setDefaultMode', mode: e.target.value });
+$('openDashboard').onclick = () => bg({ cmd: 'openDashboard' });
 $('savePort').onclick = async () => { await bg({ cmd: 'setPort', value: $('port').value }); setTimeout(render, 600); };
 
 render();

@@ -12,7 +12,7 @@ export function versionCheck(extVersion) {
   if (extVersion === SERVER_VERSION) return { ok: true, server: SERVER_VERSION, extension: extVersion };
   return {
     ok: false, server: SERVER_VERSION, extension: extVersion,
-    note: `The browser extension (${extVersion}) and the MCP server (${SERVER_VERSION}) are different versions. Update both from the same release, then reload the extension (browser_reload_extension, or chrome://extensions > reload).`,
+    note: `The browser extension (${extVersion}) and the MCP server (${SERVER_VERSION}) are different versions. Update both from the same release (installed from npm: run "npx -y sf-test-bridge extension"), then reload the extension (browser_reload_extension, or chrome://extensions > reload).`,
   };
 }
 
@@ -30,7 +30,7 @@ export async function runDoctor(request, { checkCli = true } = {}) {
 
   const ext = hub?.extensions?.find((e) => e.active);
   add('Browser extension connected', !!ext, ext ? `${ext.browser} ${ext.version}` : 'not connected',
-    'Open Chrome or Edge with the SF Test Bridge extension loaded (chrome://extensions > Developer mode > Load unpacked > extension/), then click its toolbar icon to reconnect.');
+    'Open Chrome or Edge with the SF Test Bridge extension loaded (chrome://extensions > Developer mode > Load unpacked > the extension/ folder; installed from npm: run "npx -y sf-test-bridge extension" for the folder), then click its toolbar icon to reconnect.');
 
   let st = null;
   if (ext) {

@@ -108,7 +108,7 @@ Everything stays on your machine. Nothing is sent anywhere except between the MC
 | **Action log** | `~/.sf-test-bridge/actions.jsonl` | One line per tool call. Typed text and sensitive-looking fields are redacted |
 | **Raw traffic log** | `mcp-server/logs/extension-raw-<date>.log` | Every message between the MCP server and the extension, **unredacted**: page text, field values and screenshots (as base64) from the pages Claude works on |
 
-> **Note:** the raw traffic log and `evidence/` can contain data from your org, such as customer records. Treat them as confidential, don't share or commit them (both are in `.gitignore`), and delete old ones when you no longer need them. Use `BROWSER_BRIDGE_RAW_LOG_DIR` to move the raw log and `BROWSER_BRIDGE_ACTION_LOG` to move or turn off (`off`) the action log.
+> **Note:** the raw traffic log and the evidence folder (`~/.sf-test-bridge/` when installed from npm, `mcp-server/logs/` and `evidence/` from source) can contain data from your org, such as customer records. Treat them as confidential, don't share or commit them (in a checkout both are in `.gitignore`), and delete old ones when you no longer need them. Use `BROWSER_BRIDGE_RAW_LOG_DIR` to move the raw log and `BROWSER_BRIDGE_ACTION_LOG` to move or turn off (`off`) the action log.
 
 ---
 

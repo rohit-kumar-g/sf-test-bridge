@@ -48,6 +48,10 @@ export const STEP_ACTION_NAMES = Object.keys(ACTIONS);
 // Steps that act on the page (and can produce a new error or toast).
 const ACTING = new Set(['click', 'fill', 'record_action', 'path', 'press_key', 'type']);
 
+// Errors where the command could not act at all (worth one more try in a plan
+// run): the target was not there yet, or the page did not answer in time.
+const RETRYABLE = /not found|no (element|match|field|button)|could not find|timed out|timeout|no progress|did not answer|unresponsive|not visible|covered|not ready|detached|stopped while/i;
+
 const has = (hay, needle) => String(hay ?? '').toLowerCase().includes(String(needle).toLowerCase());
 const short = (s, n = 160) => { s = String(s ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
 
@@ -128,46 +132,77 @@ function openEvidence(evidence, steps) {
   return { mode, case: run.startCase(title, { description: o.description || '' }) };
 }
 
+// Keys only the server sets (e.g. __plan, which lets a planned step run in plan
+// mode): never taken from a caller's step.
+const stripInternal = (o) => Object.fromEntries(Object.entries(o || {}).filter(([k]) => !k.startsWith('__')));
+// Step fields that belong to the plan / report, not to the browser command.
+const STEP_META = ['action', 'expect', 'name', 'evidence', 'expected', 'save'];
+
 // request(method, params, timeoutMs) -> result; log(stepAction, params, ok, resultOrMessage)
-export async function runSteps(request, { steps, tabId, evidence } = {}, log = () => {}) {
+// Options used by the plan runner (plans.js), not by the browser_steps tool:
+//   evidenceCase      an EvidenceCase to record into (instead of opening one)
+//   evidenceMode      steps | failures | off, with evidenceCase
+//   finishCase        false: leave the case status to the caller
+//   prepare(step, i)  the step to run (placeholders resolved), called just before it runs
+//   after(step, i)    after a passing step: a problem text fails the step (e.g. no record to save)
+//   stepInfo(i)       extra fields stored with step i (planned stepNo, expected text, cleanup)
+//   retryActionErrors when the browser command itself throws (element not found,
+//                     timeout, page not answering), run it once more after 2 s;
+//                     a wrong result (an expectation not met) is never retried
+//   continueOnFail    run the remaining steps after a failure (cleanup)
+export async function runSteps(request, { steps, tabId, evidence, evidenceCase, evidenceMode, finishCase = true, prepare, after, stepInfo, retryActionErrors = false, continueOnFail = false } = {}, log = () => {}) {
   if (!Array.isArray(steps) || !steps.length) throw new Error('steps must be a non-empty array of {action, ...}');
+  steps = steps.map(stripInternal);
   const lines = [];
   const t0 = Date.now();
   let failedAt = null;
-  const ev = openEvidence(evidence, steps);
+  const ev = evidenceCase ? { mode: String(evidenceMode || EVIDENCE_MODE).toLowerCase(), case: evidenceCase } : openEvidence(evidence, steps);
   let shots = 0;
+  let retries = 0;
   // Store one step (and its screenshots) in the evidence case.
   const record = async (i, stepName, action, ok, secs, line, extra) => {
     if (!ev) return;
     const st = steps[i];
-    const want = st.evidence !== false && (ev.mode === 'steps' || !ok || st.evidence === true);
+    // off (plan runs only): the steps are recorded, without screenshots
+    const want = ev.mode !== 'off' && st.evidence !== false && (ev.mode === 'steps' || !ok || st.evidence === true);
     const exp = st.expect ? Object.entries(st.expect).filter(([k]) => k !== 'timeoutMs').map(([k, v]) => `${k} "${v}"`).join(', ') : '';
     const caption = `#${i + 1} ${ok ? 'PASS' : 'FAIL'} ${stepName ? `${stepName} - ` : ''}${action}${exp ? ` | expect ${exp}` : ''}`;
     const tab = st.tabId ?? tabId;
+    const sn = ev.case.data.steps.length + 1; // a plan case also holds its cleanup steps
     let shot = null;
     let detail = null;
     if (want) {
-      shot = await ev.case.capture(request, { n: i + 1, status: ok ? 'pass' : 'fail', caption, tabId: tab });
-      if (!ok) detail = await ev.case.capture(request, { n: i + 1, status: 'fail', caption: `${caption} (first error in view)`, detail: true, tabId: tab });
+      shot = await ev.case.capture(request, { n: sn, status: ok ? 'pass' : 'fail', caption, tabId: tab });
+      if (!ok) detail = await ev.case.capture(request, { n: sn, status: 'fail', caption: `${caption} (first error in view)`, detail: true, tabId: tab });
     }
     if (shot?.file) shots++;
     if (detail?.file) shots++;
     ev.case.addStep({
-      n: i + 1, name: stepName || '', action, status: ok ? 'passed' : 'failed', durationMs: Math.round(Number(secs) * 1000),
-      line, params: Object.fromEntries(Object.entries(st).filter(([k]) => !['action', 'expect', 'name', 'evidence'].includes(k))),
-      expect: st.expect, ...extra,
+      n: sn, name: stepName || '', action, status: ok ? 'passed' : 'failed', durationMs: Math.round(Number(secs) * 1000),
+      line, params: Object.fromEntries(Object.entries(st).filter(([k]) => !STEP_META.includes(k) && k !== 'tabId')),
+      expect: st.expect, ...(stepInfo ? stepInfo(i) : {}), ...extra,
       screenshot: shot?.file || null, detail: detail?.file || null, url: shot?.url || null,
       marked: shot?.marked || null, captureError: shot?.error || null,
     });
   };
   for (let i = 0; i < steps.length; i++) {
-    const { action, expect = {}, evidence: _ev, ...params } = steps[i];
+    if (prepare) {
+      try { steps[i] = stripInternal(await prepare(steps[i], i)); } catch (e) {
+        lines.push(`#${i + 1} FAIL ${steps[i].name ? `${steps[i].name}: ` : ''}${steps[i].action}: ${e.message}`);
+        await record(i, steps[i].name, steps[i].action, false, '0', lines[lines.length - 1], { error: e.message });
+        failedAt ??= i + 1;
+        if (continueOnFail) continue;
+        break;
+      }
+    }
+    const { action, expect = {}, evidence: _ev, expected: _x, save: _s, ...params } = steps[i];
     const n = `#${i + 1}`;
     const def = ACTIONS[action];
     if (!def) {
       lines.push(`${n} FAIL ${action}: unknown action (use ${STEP_ACTION_NAMES.join(', ')})`);
       await record(i, params.name, action, false, '0', lines[lines.length - 1], { error: 'unknown action' });
-      failedAt = i + 1;
+      failedAt ??= i + 1;
+      if (continueOnFail) continue;
       break;
     }
     // A step description can go in `name` (shown in the result line).
@@ -195,12 +230,21 @@ export async function runSteps(request, { steps, tabId, evidence } = {}, log = (
     const net = acting && expect.error ? await request('netMark', { tabId: params.tabId }, 10_000).catch(() => null) : null;
     let r = null;
     let err = null;
-    try {
-      r = await request(def.method, params, timeoutMs);
-      log(action, params, true, r);
-    } catch (e) {
-      err = e.message;
-      log(action, params, false, err);
+    let firstError = null;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        r = await request(def.method, params, timeoutMs);
+        log(action, params, true, r);
+        err = null;
+      } catch (e) {
+        err = e.message;
+        log(action, params, false, err);
+      }
+      // one retry when the command could not act (not for refusals or wrong results)
+      if (!err || !retryActionErrors || attempt || expect.error || !RETRYABLE.test(err)) break;
+      firstError = err;
+      retries++;
+      await new Promise((res) => setTimeout(res, 2000));
     }
     if (r && action === 'get_text') r.__max = params.maxChars && params.maxChars < 2000 ? params.maxChars : 600;
     const problems = [];
@@ -260,23 +304,35 @@ export async function runSteps(request, { steps, tabId, evidence } = {}, log = (
       ...(errorSource ? { errorSource } : {}),
       ...(dismissed ? { dismissedAlerts: dismissed } : {}),
     };
+    if (!problems.length && after) {
+      const p = await after(steps[i], i, r);
+      if (p) problems.push(p);
+    }
+    if (firstError) {
+      extra.retried = true;
+      extra.firstError = firstError;
+    }
+    const retryNote = firstError ? ` [retried once; first try: ${short(firstError, 120)}]` : '';
     if (problems.length) {
-      lines.push(`${n} FAIL ${name}${action} (${secs}): ${problems.join('; ')}${body ? ` || ${body}` : ''}`);
+      extra.error = problems.join('; ');
+      lines.push(`${n} FAIL ${name}${action} (${secs}): ${problems.join('; ')}${body ? ` || ${body}` : ''}${retryNote}`);
       await record(i, stepName, action, false, secsN, lines[lines.length - 1], extra);
-      failedAt = i + 1;
+      failedAt ??= i + 1;
+      if (continueOnFail) continue;
       break;
     }
-    lines.push(`${n} PASS ${name}${action} (${secs})${body ? `: ${body}` : ''}`);
+    lines.push(`${n} PASS ${name}${action} (${secs})${body ? `: ${body}` : ''}${retryNote}`);
     await record(i, stepName, action, true, secsN, lines[lines.length - 1], extra);
   }
   const total = `${((Date.now() - t0) / 1000).toFixed(1)}s`;
+  const failLine = [...lines].reverse().find((l) => /^#\d+ FAIL /.test(l));
   lines.push(failedAt
-    ? `FAIL at step ${failedAt}/${steps.length} (${total}); steps after it were not run`
+    ? `FAIL at step ${failedAt}/${steps.length} (${total}); ${continueOnFail ? 'the other steps still ran' : 'steps after it were not run'}`
     : `PASS ${steps.length}/${steps.length} steps (${total})`);
-  if (ev) {
-    ev.case.finish(failedAt ? 'failed' : 'passed', failedAt ? lines[lines.length - 2] : undefined);
+  if (ev && finishCase) {
+    ev.case.finish(failedAt ? 'failed' : 'passed', failedAt ? failLine : undefined);
     // only the folder goes back to Claude, never the images
     lines.push(`Evidence: ${shown(ev.case)} (${shots} screenshot${shots === 1 ? '' : 's'}; case.json)`);
   }
-  return { ok: !failedAt, failedAt, text: lines.join('\n'), evidenceDir: ev ? ev.case.dir : null };
+  return { ok: !failedAt, failedAt, retries, text: lines.join('\n'), evidenceDir: ev ? ev.case.dir : null };
 }

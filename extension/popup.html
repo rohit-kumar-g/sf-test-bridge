@@ -32,6 +32,8 @@
   .dot.on { background: var(--ok); }
   .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
   .pill.paused { color: var(--warn); border-color: var(--warn); }
+  header #openDashboard { margin-left: auto; }
+  .pill.plan { color: var(--accent, #0b5cab); border-color: currentColor; }
 
   /* main tabs */
   [role=tablist].main { display: flex; border-bottom: 1px solid var(--line); padding: 0 6px; }
@@ -112,6 +114,7 @@
   <b>SF Test Bridge</b>
   <span id="pausedPill" class="pill" hidden>Paused</span>
   <span id="browser" class="muted"></span>
+  <button id="openDashboard" class="small" type="button" title="Test runs, plans and evidence">Dashboard</button>
 </header>
 
 <div class="main" role="tablist" aria-label="Sections">
@@ -261,6 +264,13 @@
     <div class="label">Orgs whose setup Claude may read</div>
     <div class="muted">Fields, picklists, layouts and record types, read with your own login. Never records' data. Cached by the MCP server for 1 hour.</div>
     <ul id="consentList" class="tabs" style="margin-top:6px"></ul>
+  </div>
+  <div class="card stack">
+    <div class="label">New Claude sessions start in</div>
+    <div class="muted">Plan mode runs only saved test plans, for rechecks and regressions.</div>
+    <div class="field">
+      <select id="defaultMode" aria-label="Mode of new Claude sessions"><option value="explore">Explore mode</option><option value="plan">Plan mode</option></select>
+    </div>
   </div>
   <div class="card stack">
     <div class="label">When a Claude session ends</div>

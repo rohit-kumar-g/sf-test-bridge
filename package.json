@@ -1,0 +1,52 @@
+{
+  "name": "sf-test-bridge",
+  "version": "0.5.0",
+  "description": "Let Claude Code (or any MCP client) test Salesforce in your own Chrome or Edge, with your existing logins: MCP server, browser extension and test evidence dashboard.",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "claude",
+    "claude-code",
+    "salesforce",
+    "lightning",
+    "testing",
+    "browser-automation",
+    "chrome-extension",
+    "debug-logs",
+    "apex",
+    "flow"
+  ],
+  "homepage": "https://github.com/rohit-kumar-g/sf-test-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/rohit-kumar-g/sf-test-bridge/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rohit-kumar-g/sf-test-bridge.git"
+  },
+  "license": "MIT",
+  "bin": {
+    "sf-test-bridge": "mcp-server/src/bin.js"
+  },
+  "files": [
+    "mcp-server/package.json",
+    "mcp-server/src/",
+    "extension/",
+    "dashboard/",
+    "docs/*.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "npm --prefix mcp-server test",
+    "check-package": "node tools/check-package.mjs",
+    "prepublishOnly": "node tools/check-package.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ws": "8.22.0"
+  }
+}

@@ -21,6 +21,9 @@
     return `<div class="donut" data-pct="${pct(t)}%" style="background:conic-gradient(${stops.join(',') || 'var(--untested) 0deg 360deg'})"></div>`;
   };
   const api = async (p) => { const r = await fetch(`/api/${p}`); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText); return r.json(); };
+  const CMP = { regression: ['newly failing', 'failed'], fixed: ['fixed', 'passed'], stillFailing: ['still failing', 'blocked'], flaky: ['flaky', 'retest'], newCase: ['new case', 'untested'], removed: ['not in this version', 'untested'] };
+  const cmpTag = (k) => (k && CMP[k] ? `<span class="chip small s-${CMP[k][1]}" title="compared with the previous run of the plan">${esc(CMP[k][0])}</span>` : '');
+  const planTag = (pl) => (pl ? `<span class="tag" title="plan run: fixed steps, run as saved">plan ${esc(pl.id)} v${esc(pl.version)}${pl.trial ? ' · trial' : ''}</span>` : '');
   const crumbs = (items) => {
     $('#crumbs').innerHTML = items.map(([label, href]) => (href ? `<a href="${href}">${esc(label)}</a>` : `<span>${esc(label)}</span>`)).join('<span class="sep">/</span>');
   };
@@ -37,7 +40,7 @@
     app.innerHTML = `<h1>Test runs</h1><p class="muted">${runs.length} run(s), newest first</p>
       <div class="panel"><table><thead><tr><th>Run</th><th>Project</th><th class="hide-sm">Last activity</th><th>Results</th><th class="num">Passed</th><th class="num">Cases</th><th class="num hide-sm">Time</th></tr></thead><tbody>
       ${runs.map((r) => `<tr class="click" data-href="#/run/${enc(r.project)}/${enc(r.id)}">
-        <td><a href="#/run/${enc(r.project)}/${enc(r.id)}">${esc(r.title)}</a><div class="muted">${esc(r.id)}${r.finishedAt ? '' : ' · open'}</div></td>
+        <td><a href="#/run/${enc(r.project)}/${enc(r.id)}">${esc(r.title)}</a> ${planTag(r.plan)}<div class="muted">${esc(r.id)}${r.finishedAt ? '' : ' · open'}</div></td>
         <td>${esc(r.project)}</td><td class="hide-sm">${esc(when(r.lastAt))}</td>
         <td>${bar(r.totals)}<div class="muted">${STATUSES.filter((s) => r.totals[s]).map((s) => `${r.totals[s]} ${s}`).join(' · ')}</div></td>
         <td class="num">${pct(r.totals)}%</td><td class="num">${r.cases}</td><td class="num hide-sm">${dur(r.durationMs)}</td></tr>`).join('')}
@@ -53,15 +56,15 @@
     const draw = () => {
       const list = r.caseList.filter((c) => (!filter.status || c.status === filter.status) && (!filter.q || `${c.title} ${c.failure || ''}`.toLowerCase().includes(filter.q.toLowerCase())));
       $('#cases').innerHTML = list.length ? list.map((c) => `<tr class="click" data-href="#/case/${enc(project)}/${enc(run)}/${enc(c.id)}">
-          <td class="muted">C${String(c.n || '').padStart(3, '0')}</td>
-          <td><a href="#/case/${enc(project)}/${enc(run)}/${enc(c.id)}">${esc(c.title)}</a>${c.failure && c.status !== 'passed' ? `<div class="fail-text">${esc(c.failure).slice(0, 300)}</div>` : ''}</td>
-          <td>${chip(c.status)}${c.reviewed ? ` <span class="muted" title="set by a reviewer (automatic: ${esc(c.autoStatus)})">✎</span>` : ''}</td>
+          <td class="muted">${c.caseId ? esc(c.caseId) : `C${String(c.n || '').padStart(3, '0')}`}</td>
+          <td><a href="#/case/${enc(project)}/${enc(run)}/${enc(c.id)}">${esc(c.title)}</a>${c.failure && c.status !== 'passed' ? `<div class="fail-text">${esc(c.failure).slice(0, 300)}</div>` : ''}${c.cleanup === 'failed' ? '<div class="fail-text">Cleanup failed: records may be left in the org</div>' : ''}</td>
+          <td>${chip(c.status)}${c.reviewed ? ` <span class="muted" title="set by a reviewer (automatic: ${esc(c.autoStatus)})">✎</span>` : ''} ${cmpTag(c.compare)}${c.retries ? ' <span class="muted" title="a step passed only after one retry">↻</span>' : ''}</td>
           <td class="num">${c.steps}</td><td class="num">${dur(c.durationMs)}</td></tr>`).join('')
         : '<tr><td colspan="5" class="empty">No cases match.</td></tr>';
       document.querySelectorAll('.filters button').forEach((b) => b.classList.toggle('on', b.dataset.s === filter.status));
     };
     app.innerHTML = `<div class="panel head">${donut(r.totals)}
-        <div class="info"><h1>${esc(r.title)}</h1><div class="muted">${esc(r.project)} · started ${esc(when(r.startedAt))}${r.finishedAt ? ` · finished ${esc(when(r.finishedAt))}` : ' · open'} · ${dur(r.durationMs)}</div>
+        <div class="info"><h1>${esc(r.title)} ${planTag(r.plan)}</h1>${r.compare?.previous ? `<p>Compared with <a href="#/run/${enc(project)}/${enc(r.compare.previous)}">${esc(r.compare.previous)}</a>: ${Object.keys(CMP).filter((k) => r.compare[k]?.length).map((k) => `${cmpTag(k)} ${esc(r.compare[k].join(', '))}`).join(' · ') || 'no changes'}</p>` : ''}<div class="muted">${esc(r.project)} · started ${esc(when(r.startedAt))}${r.finishedAt ? ` · finished ${esc(when(r.finishedAt))}` : ' · open'} · ${dur(r.durationMs)}</div>
         ${r.description ? `<p>${esc(r.description)}</p>` : ''}${env ? `<p class="muted">${env}</p>` : ''}</div>
         <div class="stats">${STATUSES.map((s) => `<div class="stat"><b style="color:${color(s)}">${r.totals[s] || 0}</b><span>${s}</span></div>`).join('')}</div></div>
       <div class="filters"><button data-s="">All (${r.cases})</button>${STATUSES.filter((s) => r.totals[s]).map((s) => `<button data-s="${s}">${s} (${r.totals[s]})</button>`).join('')}
@@ -82,7 +85,7 @@
     const steps = (c.steps || []).map((s) => {
       const imgs = [s.screenshot && { f: s.screenshot, cap: `#${s.n} ${s.status} ${s.name || s.action}` }, s.detail && { f: s.detail, cap: `#${s.n} ${s.status} ${s.name || s.action} (first error in view)`, fail: true }].filter(Boolean);
       const thumbs = imgs.map((im) => { gallery.push({ src: file(im.f), cap: im.cap }); return `<img class="thumb${im.fail ? ' fail' : ''}" loading="lazy" src="${file(im.f)}" data-i="${gallery.length - 1}" alt="${esc(im.cap)}">`; }).join('');
-      return `<tr><td class="muted">${s.n}</td><td><b>${esc(s.name || s.action)}</b><div class="muted">${esc(s.action)}</div></td>
+      return `<tr${s.cleanup ? ' class="cleanup"' : ''}><td class="muted">${esc(s.stepNo ?? s.n)}</td><td><b>${esc(s.name || s.action)}</b><div class="muted">${esc(s.action)}${s.cleanup ? ' · cleanup' : ''}${s.retried ? ` · <span title="${esc(s.firstError || '')}">retried once</span>` : ''}</div>${s.expected ? `<div class="expected">Expected: ${esc(s.expected)}</div>` : ''}</td>
         <td>${chip(s.status, true)}</td><td class="num">${dur(s.durationMs)}</td>
         <td class="line hide-sm">${esc(s.error ? `${s.error}\n` : '')}${esc(s.result || '')}${s.alerts?.length && !/alerts:/.test(s.result || '') ? `\nalerts: ${esc(s.alerts.join(' | '))}` : ''}${s.staleAlerts?.length ? `\nold alerts from earlier actions (ignored): ${esc(s.staleAlerts.join(' | '))}` : ''}${s.serverErrors?.length ? `\nserver errors: ${esc(s.serverErrors.join(' | '))}` : ''}${s.captureError ? `\n(no screenshot: ${esc(s.captureError)})` : ''}</td>
         <td><div class="thumbs">${thumbs}</div></td></tr>`;
@@ -121,6 +124,28 @@
     app.querySelectorAll('.thumb').forEach((t) => t.addEventListener('click', () => openLb(Number(t.dataset.i))));
   }
 
+  // ---------- plans ----------
+  const planCase = (c) => `<tr><td class="muted">${esc(c.caseId)}</td><td><details><summary>${esc(c.title)}</summary><ol class="plansteps">${c.steps.map((st) => `<li><b>${esc(st.name || st.action)}</b> <span class="muted">${esc(st.action)}</span>${st.expected ? `<div class="expected">Expected: ${esc(st.expected)}</div>` : ''}${st.expect ? `<div class="muted">checks: ${esc(Object.entries(st.expect).map(([k, v]) => `${k} "${v}"`).join(', '))}</div>` : ''}</li>`).join('')}${(c.cleanup || []).map((st) => `<li class="cleanup"><b>${esc(st.name || st.action)}</b> <span class="muted">cleanup</span></li>`).join('')}</ol></details></td>
+    <td class="num">${c.steps.length}</td><td class="muted">${c.steps.filter((st) => st.expect && Object.keys(st.expect).length).length}</td></tr>`;
+  const planRun = (p, r) => `<tr class="click" data-href="#/run/${enc(p.project)}/${enc(r.id)}"><td><a href="#/run/${enc(p.project)}/${enc(r.id)}">${esc(r.id)}</a>${r.trial ? ' <span class="muted">trial</span>' : ''}</td><td>${esc(when(r.startedAt))}</td><td>${bar(r.totals)}</td>
+    <td>${r.compare?.previous ? Object.keys(CMP).filter((k) => r.compare[k]?.length).map((k) => cmpTag(k)).join(' ') || '<span class="muted">no changes</span>' : '<span class="muted">baseline</span>'}</td></tr>`;
+  async function plansView() {
+    const { plans, root } = await api('plans');
+    crumbs([['Test runs', '#/'], ['Plans']]);
+    if (!plans.length) {
+      app.innerHTML = `<div class="panel empty">No test plans yet. Claude saves them with <code>browser_plan action=save</code> (or <code>from_run</code>) in <code>${esc(root)}</code>.</div>`;
+      return;
+    }
+    app.innerHTML = `<h1>Test plans</h1><p class="muted">Fixed test cases, run exactly as saved, for rechecks and regressions.</p>${plans.map((p) => {
+      const last = p.versions[p.versions.length - 1];
+      return `<div class="panel plan"><h2>${esc(p.title)} <span class="muted">${esc(p.project)}/${esc(p.id)}</span></h2>
+        <div class="muted">${p.versions.map((v) => `v${v.version} ${v.status}${v.lockedAt ? ` (${esc(when(v.lockedAt))})` : ''}`).join(' · ')}</div>
+        ${last.description ? `<p>${esc(last.description)}</p>` : ''}
+        <table><thead><tr><th>Case</th><th>Title</th><th class="num">Steps</th><th>Checks</th></tr></thead><tbody>${last.cases.map(planCase).join('')}</tbody></table>
+        <h3>Runs</h3>${p.runs.length ? `<table><tbody>${p.runs.map((r) => planRun(p, r)).join('')}</tbody></table>` : '<p class="muted">Not run yet.</p>'}</div>`;
+    }).join('')}`;
+  }
+
   // ---------- lightbox ----------
   const lb = $('#lightbox');
   let lbi = 0;
@@ -149,7 +174,8 @@
   async function route() {
     const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
     try {
-      if (parts[0] === 'run' && parts.length === 3) await runView(parts[1], parts[2]);
+      if (parts[0] === 'plans') await plansView();
+      else if (parts[0] === 'run' && parts.length === 3) await runView(parts[1], parts[2]);
       else if (parts[0] === 'case' && parts.length === 4) await caseView(parts[1], parts[2], parts[3]);
       else await runsView();
     } catch (e) {

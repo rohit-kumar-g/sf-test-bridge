@@ -18,6 +18,7 @@ Every tool the MCP server offers, how a whole test case runs in one call, and th
 | `browser_path` | Read and move the Salesforce Path, and fill its key fields |
 | `browser_steps` | Run a whole test case (several actions with expected results) in one call; returns PASS/FAIL per step |
 | `browser_evidence` | Save annotated screenshots for test reports and open the evidence dashboard |
+| `browser_plan` | Test plans and plan mode: save fixed cases, lock them, run them exactly as saved, compare with the previous run |
 | `browser_wait_for`, `browser_options`, `browser_type`, `browser_select`, `browser_press_key`, `browser_hover`, `browser_scroll`, `browser_window` | Waiting and lower-level input |
 | `browser_console`, `browser_network`, `browser_dialog`, `browser_evaluate`, `browser_upload` | Debugging and testing helpers |
 | `browser_screenshot` | Visual UI review only. Every other tool returns text |
@@ -37,11 +38,62 @@ Each action's result includes what happened afterwards: URL, toasts, field error
 
 `expect` takes `toast`, `error`, `fieldError`, `text`, `textGone`, `url`, `outcome` and `current` (Path stage). The run stops at the first failed step.
 
+## Plans and plan mode (rechecks and regressions)
+
+Exploring is the default: the agent decides each step as it goes. For a **recheck** ("I built this last week, does it still work?") or a **regression** after changes, you want the same steps every time instead. That's what plans are for.
+
+A **plan** is a set of test cases saved once and **locked** as a version. Each run of it:
+
+- runs every case exactly as saved, and lists every case even when it is not run (as untested);
+- uses fresh test data: `{{run}}` gives each run its own record names, and `save: "opp"` keeps the Id of a record a step created, for `{{opp.url}}` later;
+- runs the case's `cleanup` steps afterwards, even when the case failed;
+- retries a step once only when its command could not act at all (element not found, timeout). A wrong result is never retried;
+- compares each case with the last run that ran it: **newly failing**, **fixed**, **still failing**, **flaky**.
+
+**Plan mode** makes a session keep to its plans: only planned steps can act on the page (reading stays allowed), and any other click, fill or record action is refused with the call to make instead. Turn it on:
+
+- in the extension popup: the **Explore / Plan mode** button next to each Claude session, or **Settings > New Claude sessions start in**;
+- by asking the agent ("re-run the Opportunity checks"), or the agent turns it on itself for a recheck (`browser_plan action=mode mode=plan`).
+
+### Example
+
+```text
+browser_plan action=from_run project=dev plan=opp run=adhoc-20261203 into={caseId: "TC01", title: "Create an Opportunity"}
+browser_plan action=save project=dev plan=opp cases=[...]      # names -> "Bridge Test {{run}}", add save / cleanup
+browser_plan action=lock project=dev plan=opp                  # v1 = the baseline
+browser_plan action=mode mode=plan reason="recheck after the Discount change"
+browser_plan action=run project=dev plan=opp
+```
+
+A case in a plan:
+
+```json
+{"caseId": "TC01", "title": "Create an Opportunity",
+ "steps": [
+  {"action": "navigate", "url": "/lightning/o/Opportunity/new"},
+  {"action": "fill", "fields": [{"label": "Opportunity Name", "value": "Bridge Test {{run}}"}, {"label": "Close Date", "value": "{{today+30}}"}, {"label": "Stage", "value": "Prospecting"}],
+   "submit": "Save", "expect": {"toast": "was created"}, "expected": "Saved; the new record opens", "save": "opp"},
+  {"action": "get_text", "expect": {"text": "Prospecting"}, "expected": "Stage is Prospecting"}],
+ "cleanup": [{"action": "navigate", "url": "{{opp.url}}"}, {"action": "record_action", "label": "Delete"}, {"action": "click", "text": "Delete", "scope": "modal"}]}
+```
+
+Run output:
+
+```text
+TC01 PASSED (3 steps)
+TC02 FAILED: step 2 FAIL Save: fill (3.1s): expected toast "was saved"; alerts: Discount needs an approver
+Totals: 1 passed, 1 failed
+Compared with opp-v1-r3:
+  NEWLY FAILING (regression): TC02
+```
+
+Plans are kept in `plans/<project>/<plan>/v<N>.json` (installed from npm: `~/.sf-test-bridge/plans`; set `BROWSER_BRIDGE_PLANS_DIR` to keep them elsewhere, for example in your project). A locked version never changes: `action=revise` starts the next one. `action=run draft=true` tries a draft as a **trial** that is never compared.
+
 ## Test evidence dashboard
 
 `browser_steps` saves an annotated screenshot after each step into `evidence/<project>/<run>/<case>/`. It marks the element acted on, errors in red and toasts in green. Claude gets back only the file path, not the image.
 
-To view the evidence, run `node dashboard/server.js` and open http://127.0.0.1:17380, or ask Claude to start the dashboard. It shows runs, cases and steps with their screenshots, and a reviewer can mark a case passed, failed, blocked or retest, with a comment.
+To view the evidence, click **Dashboard** in the extension popup, ask Claude to start it, or run `node dashboard/server.js` and open http://127.0.0.1:17380. It shows runs, cases and steps with their screenshots, and a reviewer can mark a case passed, failed, blocked or retest, with a comment. **Plans** lists each plan's versions, cases and runs; a plan run shows every planned case, each step's expected result, and what changed since the previous run.
 
 ---
 

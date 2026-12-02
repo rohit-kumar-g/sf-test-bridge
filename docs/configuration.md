@@ -12,10 +12,11 @@ All optional, set as environment variables for the MCP server (for example with 
 | `BROWSER_BRIDGE_CHARTER` | `~/.sf-test-bridge/charter.md` | Your instructions for AI agents (created from the default on first use) |
 | `BROWSER_BRIDGE_SESSION` | project folder name | Name of this session's lane (tab group "Claude · <name>") |
 | `BROWSER_BRIDGE_DASHBOARD_PORT` | `17380` | Evidence dashboard port |
-| `BROWSER_BRIDGE_EVIDENCE_DIR` | `evidence/` | Where evidence is saved |
+| `BROWSER_BRIDGE_EVIDENCE_DIR` | `~/.sf-test-bridge/evidence` (npm), `evidence/` (from source) | Where evidence is saved |
 | `BROWSER_BRIDGE_EVIDENCE` | `steps` | `steps`, `failures` or `off` |
 | `BROWSER_BRIDGE_ACTION_LOG` | `~/.sf-test-bridge/actions.jsonl` | Action log file, or `off` |
-| `BROWSER_BRIDGE_RAW_LOG_DIR` | `mcp-server/logs/` | Raw traffic log folder |
+| `BROWSER_BRIDGE_RAW_LOG_DIR` | `~/.sf-test-bridge/logs` (npm), `mcp-server/logs/` (from source) | Raw traffic log folder |
+| `BROWSER_BRIDGE_EXTENSION_DIR` | `~/.sf-test-bridge/extension` | Where `npx sf-test-bridge extension` copies the extension |
 | `BROWSER_BRIDGE_EXTENSION_ID` | `kokfnnhacmipalbbndbpnbhpfhilopef` | Extension ID to accept, if you load the extension with your own key |
 
 If you run Chrome and Edge at the same time, the most recently connected one is used. `browser_status` with `use: "<id>"` switches.
@@ -42,6 +43,8 @@ The session name is the project folder name. Set `BROWSER_BRIDGE_SESSION` for th
 `browser_reload_extension` is refused while another session is running a command, because a reload stops every command in flight. Pass `force: true` to reload anyway.
 
 ## Command line (without an MCP client)
+
+Installed from npm, every command below also works as `npx -y sf-test-bridge <command>` (for example `npx -y sf-test-bridge doctor`); `npx -y sf-test-bridge --help` lists the main ones.
 
 `node mcp-server/src/cli.js doctor` checks the setup; `node mcp-server/src/cli.js charter [diff|reset]` shows, compares or restores the agent instructions.
 

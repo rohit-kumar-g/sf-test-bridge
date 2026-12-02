@@ -27,13 +27,16 @@ export function changedFiles(root, { since, files } = {}) {
   if (Array.isArray(files) && files.length) {
     return { source: 'given files', changes: files.map((f) => ({ file: path.relative(root, path.resolve(root, f)).replace(/\\/g, '/'), status: 'changed' })) };
   }
-  let top;
-  try { top = git(root, ['rev-parse', '--show-toplevel']); } catch {
+  let top; let prefix;
+  try { top = git(root, ['rev-parse', '--show-toplevel']); prefix = git(root, ['rev-parse', '--show-prefix']); } catch {
     throw new Error(`${root} is not in a git repository: pass files (the changed source files) instead.`);
   }
   let pkgs = ['force-app'];
   try { pkgs = JSON.parse(fs.readFileSync(path.join(root, 'sfdx-project.json'), 'utf8')).packageDirectories.map((p) => p.path); } catch { /* default */ }
-  const specs = pkgs.map((p) => path.relative(top, path.join(root, p)).replace(/\\/g, '/'));
+  // paths relative to the repository from git itself (--show-prefix: the project folder inside it), never by
+  // comparing absolute paths: git gives the real path, the project path may be a short (8.3) name, a junction or a symlink
+  const specs = pkgs.map((p) => path.posix.normalize(`${prefix}${String(p).replace(/\\/g, '/')}`));
+  const fromTop = (f) => path.posix.relative(prefix.replace(/\/$/, '') || '.', f);
   const read = (base) => {
     const out = [];
     // no rename detection: a different file name is a different API name (delete + add)
@@ -45,7 +48,7 @@ export function changedFiles(root, { since, files } = {}) {
     if (base === 'HEAD') {
       for (const f of git(top, ['ls-files', '--others', '--exclude-standard', '--', ...specs]).split('\n').filter(Boolean)) out.push({ file: f, status: 'added' });
     }
-    return out.map((c) => ({ ...c, file: path.relative(root, path.join(top, c.file)).replace(/\\/g, '/') }));
+    return out.map((c) => ({ ...c, file: fromTop(c.file) }));
   };
   if (since) return { source: `changes since ${since} (including uncommitted)`, changes: read(since) };
   let changes = [];

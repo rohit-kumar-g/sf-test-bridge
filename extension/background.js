@@ -16,7 +16,7 @@
 // Site lists (popup): Claude may only act on pages whose URL is in the allow
 // list (when one is set) and not in the block list - see sitepolicy.js.
 
-importScripts('sitepolicy.js');
+importScripts('sitepolicy.js', 'planmode.js');
 
 const DEFAULT_PORT = 17345;
 const PING_MS = 20_000;
@@ -45,6 +45,7 @@ const S = {
   managed: {}, // Chrome enterprise policy (chrome.storage.managed): allowList, blockList, productionWrites, orgSetupReading
   closeOnEnd: false, // when a lane ends: close its tabs (true) or only release them
   laneIdleMin: 30, // end a lane after this many idle minutes (0 = never)
+  defaultMode: 'explore', // mode of new agent sessions: explore | plan (planmode.js)
   // tab ownership: chrome.storage.local so it survives extension reloads;
   // cleared on browser startup because tab ids are reused across sessions.
   controlled: {}, // tabId -> 'claude' | 'user' | 'child'
@@ -57,7 +58,7 @@ const S = {
 };
 const TAB_KEYS = ['controlled', 'owner', 'lanes', 'groups'];
 const ready = (async () => {
-  const l = await chrome.storage.local.get(['port', 'paused', 'openMode', 'allowList', 'blockList', 'sitesDefaultsVersion', 'orgConsent', 'orgTypeOverride', 'prodWrites', 'closeOnEnd', 'laneIdleMin', ...TAB_KEYS]);
+  const l = await chrome.storage.local.get(['port', 'paused', 'openMode', 'allowList', 'blockList', 'sitesDefaultsVersion', 'orgConsent', 'orgTypeOverride', 'prodWrites', 'closeOnEnd', 'laneIdleMin', 'defaultMode', ...TAB_KEYS]);
   Object.assign(S, Object.fromEntries(Object.entries(l).filter(([, v]) => v !== undefined)));
   // First start (or first start since site lists exist): use the defaults.
   // After that the user's lists are kept, even if they emptied them.
@@ -327,6 +328,7 @@ function laneOf(params) {
     lane = S.lanes[id] = {
       id, label: String(s?.label || 'Claude').slice(0, 40), keep: s ? !!s.keep : true, agent: !!s?.agent,
       lastTabId: null, windowId: null, color: LANE_COLORS.find((c) => !used.has(c)) || 'grey', since: Date.now(),
+      ...(s?.agent && S.defaultMode === 'plan' ? { mode: PlanMode.makeMode('plan', 'user', 'new sessions start in plan mode (extension settings)') } : {}),
     };
   }
   lane.lastSeen = Date.now();
@@ -337,6 +339,8 @@ function laneOf(params) {
 // briefs (AI agent sessions)
 // ---------------------------------------------------------------------------
 class BriefRequired extends Error {}
+// A session in plan mode tried to act outside its plan (planmode.js).
+class PlanModeOnly extends Error {}
 // Commands that change data or the page need a brief with data: "write".
 // verb: a destructive action word (Delete, Mass Update, ...) when it is one.
 function requireWrite(params, what, verb = null) {
@@ -1588,7 +1592,7 @@ const commands = {
     return {
       browser: browserName(), version: chrome.runtime.getManifest().version, paused: S.paused,
       openMode: S.openMode, session: lane.label, controlledTabs: ownTabs(lane.id), lastTabId: lane.lastTabId,
-      ...(lane.agent ? { brief: lane.brief || 'none yet (needed before writes: browser_brief)' } : {}),
+      ...(lane.agent ? { brief: lane.brief || 'none yet (needed before writes: browser_brief)', mode: lane.mode || { mode: 'explore' } } : {}),
       sessions: Object.values(S.lanes).map((l) => ({
         session: l.label, you: l.id === lane.id, tabs: ownTabs(l.id).length, busy: laneBusy(l.id),
         idleMin: Math.round((Date.now() - (l.lastSeen || l.since)) / 60_000),
@@ -1708,6 +1712,17 @@ const commands = {
     };
     await saveSession();
     return { brief: lane.brief, note: lane.brief.data === 'write' ? 'Writes allowed in this org for this session.' : 'Read-only: writes stay refused until a new brief allows them.' };
+  },
+
+  // Switch the session between explore and plan mode (planmode.js).
+  async setMode(p) {
+    await ready;
+    const lane = laneOf(p);
+    const m = PlanMode.makeMode(p.mode, 'agent', p.reason);
+    if (m.error) throw new Error(m.error);
+    lane.mode = m;
+    await saveSession();
+    return { mode: m.mode, note: m.mode === 'plan' ? 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.' : 'Explore mode.' };
   },
 
   // The session's work is done: release (or close) its tabs and end its lane.
@@ -2506,7 +2521,7 @@ const commands = {
 };
 
 // Commands that never touch a page (or create their own tab).
-const NO_TAB = new Set(['status', 'reload', 'tabs', 'open', 'endSession', 'setBrief', 'orgRead']);
+const NO_TAB = new Set(['status', 'reload', 'tabs', 'open', 'endSession', 'setBrief', 'setMode', 'orgRead']);
 // Commands allowed on a tab that is on a blocked page (they only leave it).
 const LEAVE_OK = new Set(['close', 'navigate', 'dialog']);
 // Read-only debugging commands: never supersede a running command.
@@ -2551,6 +2566,9 @@ async function handle(method, params, reqId) {
   // commands that always change data or the page (click, type and dialog
   // decide inside, once they know the target)
   const WRITE_METHODS = { fill: 'browser_fill', select: 'browser_select', upload: 'browser_upload', evaluate: 'browser_evaluate' };
+  // plan mode: only the steps of a saved plan act on the page
+  const planRefusal = PlanMode.planGate(method, params, laneOf(params));
+  if (planRefusal) throw new PlanModeOnly(planRefusal);
   // record actions: by label, like clicks (Edit / New / Clone only open a form)
   if (method === 'recordAction' && WRITE_CLICK.test(String(params.label || '').trim())) {
     requireWrite(params, `the "${params.label}" action`, DESTRUCTIVE.exec(String(params.label).trim())?.[1] || null);
@@ -2614,7 +2632,7 @@ async function handle(method, params, reqId) {
     }
     return result;
   } catch (e) {
-    if (e instanceof TabBlocked || e instanceof Cancelled || e instanceof SiteBlocked || e instanceof BriefRequired || e instanceof ApprovalNeeded) throw e;
+    if (e instanceof TabBlocked || e instanceof Cancelled || e instanceof SiteBlocked || e instanceof BriefRequired || e instanceof ApprovalNeeded || e instanceof PlanModeOnly) throw e;
     if (e.watchdog || /did not answer|timed out after/.test(e.message)) {
       run.cancelled = run.cancelled || 'page stopped answering';
       const where = `${method} stopped while ${run.step} (step running for ${sec(Date.now() - run.stepAt)}, ${sec(Date.now() - run.started)} in total)`;
@@ -2656,9 +2674,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
           sessions: Object.values(S.lanes).map((l) => ({
             id: l.id, label: l.label, color: l.color, tabs: ownTabs(l.id).length, busy: laneBusy(l.id),
             brief: l.brief ? { data: l.brief.data, target: l.brief.target, org: l.brief.org } : null, agent: !!l.agent,
+            mode: l.mode || { mode: 'explore' },
             idleMin: Math.round((Date.now() - (l.lastSeen || l.since)) / 60_000),
           })),
-          closeOnEnd: S.closeOnEnd, laneIdleMin: S.laneIdleMin,
+          closeOnEnd: S.closeOnEnd, laneIdleMin: S.laneIdleMin, defaultMode: S.defaultMode,
           sitesDefaultsVersion: S.sitesDefaultsVersion || 1,
           orgConsent: S.orgConsent,
           currentOrg: (() => {
@@ -2721,6 +2740,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       case 'clearOrgCache':
         send({ type: 'clear-org-cache', orgHost: msg.host || null });
         return { ok: true };
+      case 'setLaneMode': {
+        // the user switches a session between explore and plan mode
+        const lane = S.lanes[String(msg.id)];
+        if (!lane) return { ok: false, error: 'session not found' };
+        const m = PlanMode.makeMode(msg.mode, 'user', msg.mode === 'plan' ? 'turned on in the extension' : '');
+        if (m.error) return { ok: false, error: m.error };
+        lane.mode = m;
+        await saveSession();
+        return { ok: true };
+      }
+      case 'setDefaultMode':
+        S.defaultMode = msg.mode === 'plan' ? 'plan' : 'explore';
+        await chrome.storage.local.set({ defaultMode: S.defaultMode });
+        return { ok: true };
+      case 'openDashboard': {
+        // start the evidence dashboard through the MCP server, then open it
+        let url = 'http://127.0.0.1:17380';
+        let note = null;
+        try { url = (await hubCall('dashboard', {}, 15_000))?.url || url; } catch (e) { note = 'Claude is not connected, so the dashboard may not be running.'; }
+        await chrome.tabs.create({ url });
+        return { ok: true, url, note };
+      }
       case 'setLaneOptions':
         S.closeOnEnd = !!msg.closeOnEnd;
         S.laneIdleMin = Math.max(0, Math.min(1440, Number(msg.laneIdleMin) || 0));

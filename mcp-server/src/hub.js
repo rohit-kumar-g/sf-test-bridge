@@ -27,9 +27,11 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 export const EXTENSION_ID = process.env.BROWSER_BRIDGE_EXTENSION_ID || 'kokfnnhacmipalbbndbpnbhpfhilopef';
 export const STATE_DIR = path.join(os.homedir(), '.sf-test-bridge');
-// Raw traffic log: <mcp-server>/logs/extension-raw-YYYY-MM-DD.log
+// Raw traffic log: <mcp-server>/logs/extension-raw-YYYY-MM-DD.log; installed from npm
+// (inside node_modules, which npx clears): ~/.sf-test-bridge/logs
+const SERVER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const RAW_LOG_DIR = process.env.BROWSER_BRIDGE_RAW_LOG_DIR
-  || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'logs');
+  || (/[\\/]node_modules[\\/]/.test(SERVER_DIR) ? path.join(STATE_DIR, 'logs') : path.join(SERVER_DIR, 'logs'));
 
 const log = (...a) => process.stderr.write(`[sf-test-bridge] ${a.join(' ')}\n`);
 
@@ -181,6 +183,10 @@ export class Bridge extends EventEmitter {
         const dir = path.join(STATE_DIR, 'orgs', ...(msg.orgHost ? [String(msg.orgHost).replace(/[^\w.-]/g, '_')] : []));
         if (dir.startsWith(path.join(STATE_DIR, 'orgs'))) fs.rmSync(dir, { recursive: true, force: true });
         log(`org setup cache cleared: ${msg.orgHost || 'all orgs'}`);
+      } else if (msg.type === 'ext-request' && msg.method === 'dashboard') {
+        // the popup's "Dashboard" button: start the evidence dashboard if needed
+        const reply = (o) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'ext-response', id: msg.id, ...o }));
+        import('./dashboard.js').then(async (d) => reply({ result: { url: await d.ensureDashboard() } })).catch((e) => reply({ error: e.message }));
       } else if (msg.type === 'ext-request' && msg.method === 'debuglog') {
         // the popup's Debug logs (the developer): status, start, stop, remove,
         // and the setup steps (orgs -> plan -> setup). Only the extension's own

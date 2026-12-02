@@ -6,6 +6,7 @@ logs/
 runs/*_backup/
 tests/.e2e-created.json
 evidence/
+plans/
 
 # personal / local-only (not part of the public project)
 .claude/
@@ -14,3 +15,7 @@ runs/
 prompts/
 *.local.*
 scripts/
+
+# npm package: the lockfile for development is mcp-server/package-lock.json
+/package-lock.json
+*.tgz

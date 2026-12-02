@@ -78,6 +78,12 @@ const ok = (c, m) => { assert.ok(c, m); n++; };
 
 const ch = changedFiles(root);
 ok(ch.source === 'uncommitted changes' && ch.changes.length === 8, `uncommitted + untracked files (${ch.changes.length}: ${ch.changes.map((c) => `${c.status} ${path.basename(c.file)}`).join(', ')})`);
+// the project opened through another path to the same folder (a junction / symlink; on Windows also an
+// 8.3 short name like C:\Users\RUNNER~1): git reports the real path, the result must not change
+const link = path.join(tmp, 'link');
+fs.symlinkSync(root, link, 'junction');
+const viaLink = changedFiles(link);
+ok(viaLink.changes.map((c) => `${c.status} ${c.file}`).sort().join('|') === ch.changes.map((c) => `${c.status} ${c.file}`).sort().join('|'), `same changes through a junction / symlink (${viaLink.changes.length})`);
 const comps = componentsOf(ch.changes);
 ok(comps.find((c) => c.kind === 'lwc').files.length === 2, 'the LWC bundle\'s files count as one component');
 ok(comps.find((c) => c.name === 'Old__c').status === 'deleted', 'deleted field');

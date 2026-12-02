@@ -15,26 +15,15 @@ import { orgInfo, prepareFill } from './orginfo.js';
 import { verifyChanges } from './changes.js';
 import { stateView, stop as dlStop, remove as dlRemove, analyzeWindow, traceWindow, lastSearch, readCapture, captureView, captureCheck, captureSend, captureStart, captureStop, captureSearch, captureExplain } from './debuglog.js';
 import { recordFromUrl } from './trace.js';
+import { savePlan, lockPlan, revisePlan, fromRun, listPlans, showPlan, runPlan, compareRuns } from './plans.js';
+import { ensureDashboard } from './dashboard.js';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import http from 'node:http';
-import { fileURLToPath } from 'node:url';
 
-const DASHBOARD_PORT = Number(process.env.BROWSER_BRIDGE_DASHBOARD_PORT || 17380);
-const DASHBOARD_JS = fileURLToPath(new URL('../../dashboard/server.js', import.meta.url));
-const dashboardUp = () => new Promise((resolve) => {
-  const req = http.get({ host: '127.0.0.1', port: DASHBOARD_PORT, path: '/api/health', timeout: 1500 }, (res) => { res.resume(); resolve(res.statusCode === 200); });
-  req.on('error', () => resolve(false));
-  req.on('timeout', () => { req.destroy(); resolve(false); });
-});
-// Start the evidence dashboard (detached, survives this process) unless it runs.
-async function ensureDashboard() {
-  if (!(await dashboardUp())) {
-    spawn(process.execPath, [DASHBOARD_JS], { detached: true, stdio: 'ignore', env: { ...process.env, BROWSER_BRIDGE_EVIDENCE_DIR: EVIDENCE_ROOT } }).unref();
-    for (let i = 0; i < 20 && !(await dashboardUp()); i++) await new Promise((r) => setTimeout(r, 250));
-  }
-  return `http://127.0.0.1:${DASHBOARD_PORT}`;
+// The session's mode (explore / plan), kept by the extension per session.
+async function sessionMode() {
+  try { return (await bridge.request('status', { __waitMs: 0 }, 8000)).mode || { mode: 'explore' }; } catch { return { mode: 'explore' }; }
 }
+const PLAN_MODE_REFUSAL = 'This session is in plan mode: only planned steps run (browser_plan action=run). Reading is allowed. To test something new, add it to a plan (browser_plan action=save), or switch to explore mode (browser_plan action=mode mode=explore).';
 const evidenceSpec = {
   description: 'Test evidence (annotated screenshots saved to disk; only the folder path is returned). Omit for the default (BROWSER_BRIDGE_EVIDENCE: steps), false for none, or {project, run, case, mode: "steps"|"failures"|"off", description}. The same run name collects several calls (one test case each) into one test run.',
   anyOf: [{ type: 'boolean' }, {
@@ -192,6 +181,7 @@ const TOOLS = [
         extension: st ? `${st.browser} ${st.version}${st.paused ? ' (PAUSED by the user)' : ''}` : 'not connected (ask the user to open the browser with the extension)',
         versions: versionCheck(st?.version),
         brief: st?.brief || 'none yet: needed before any write (browser_brief)',
+        mode: st?.mode ? `${st.mode.mode}${st.mode.mode === 'plan' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): only planned steps act on the page (browser_plan)` : ''}` : 'explore',
         yourTabs: st?.controlledTabs || [],
         otherSessions: (st?.sessions || []).filter((x) => !x.you).map((x) => x.session),
         siteLists: st ? `${(st.sites?.allow || []).filter((l) => l && !String(l).startsWith('#')).length || 'any site'} allowed, ${(st.sites?.block || []).filter((l) => l && !String(l).startsWith('#')).length} blocked (browser_status shows them)` : undefined,
@@ -453,6 +443,7 @@ const TOOLS = [
       required: ['steps'],
     },
     run: async (a) => {
+      if ((await sessionMode()).mode === 'plan') throw new Error(PLAN_MODE_REFUSAL);
       const t0 = Date.now();
       const text = (await runSteps(
         (m, p, t) => (m === 'fill' ? fillChecked(p, t) : bridge.request(m, p, t)), a,
@@ -550,6 +541,74 @@ const TOOLS = [
       c.addStep({ n, name: a.caption || '', action: 'capture', status: { pass: 'passed', fail: 'failed', blocked: 'blocked' }[status] || 'passed', durationMs: 0, line: a.caption || '', screenshot: shot.file, url: shot.url, marked: shot.marked });
       if (a.caseStatus) c.finish(a.caseStatus); else run.save();
       return { saved: shown(c, shot.file), marked: shot.marked };
+    },
+  },
+  {
+    name: 'browser_plan',
+    description: 'Plans: fixed test cases, run exactly as saved, for rechecks ("I built X last week, check it still works") and regressions after changes. Workflow: 1) save cases (action=save, or action=from_run to promote the passed steps of an earlier exploratory run into one case); 2) lock (freezes the version as the baseline); 3) mode=plan (or the user turns plan mode on in the extension popup): only planned steps can act on the page, reading stays allowed; 4) run: every case runs as saved, each case is listed even when not run, and the result is compared with the previous run (newly failing, fixed, still failing, flaky); 5) when behaviour changes on purpose: revise (new draft version), save, lock. A case is {caseId (stable, e.g. "TC01"), title, purpose?, steps, cleanup?}; a step is a browser_steps step plus expected (words, for the report) and save ("opp": keeps the Id of the record the step opened or created). Placeholders in step text: {{run}} (unique per run, for record names), {{stamp}}, {{today}}, {{today+7}}, {{opp}}, {{opp.url}}, {{opp.object}}. Each case needs at least one expect; cleanup steps always run after the case. In a run, a step whose command could not act (element not found, timeout) is retried once; a wrong result is never retried. In plan mode do not improvise: report failures as they are; to test something new, add it to the plan or switch to explore.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['mode', 'list', 'show', 'save', 'from_run', 'lock', 'revise', 'run', 'compare'] },
+        mode: { type: 'string', enum: ['plan', 'explore'], description: 'mode: switch this session (omit to read it)' },
+        reason: { type: 'string', description: 'mode: why (shown to the user in the extension popup), e.g. "regression after the Discount rule change"' },
+        project: { type: 'string', description: 'The org or app under test (default "default"); the same as the evidence project' },
+        plan: { type: 'string', description: 'Plan id, e.g. "discount-rule"' },
+        title: { type: 'string' }, description: { type: 'string' },
+        version: { type: 'integer', description: 'show / run: a specific version (default: the latest; run uses the latest locked)' },
+        cases: {
+          description: 'save: cases to add or replace (by caseId). run: caseIds to run (default all). from_run: evidence case folders to merge (default all of the run).',
+          type: 'array',
+          items: {
+            anyOf: [{ type: 'string' }, {
+              type: 'object',
+              properties: {
+                caseId: { type: 'string' }, title: { type: 'string' }, purpose: { type: 'string' },
+                steps: { type: 'array', items: { type: 'object', additionalProperties: true } },
+                cleanup: { type: 'array', items: { type: 'object', additionalProperties: true } },
+              },
+              required: ['caseId', 'title', 'steps'],
+            }],
+          },
+        },
+        remove: { type: 'array', items: { type: 'string' }, description: 'save: caseIds to drop from the draft' },
+        evidence: { type: 'string', enum: ['steps', 'failures', 'off'], description: 'save: screenshots in runs (default failures). run: override for this run' },
+        run: { type: 'string', description: 'from_run: the evidence run to promote from. compare: the run to compare (default the latest)' },
+        against: { type: 'string', description: 'compare: the run to compare with (default the one before)' },
+        into: { type: 'object', properties: { caseId: { type: 'string' }, title: { type: 'string' }, purpose: { type: 'string' } }, description: 'from_run: the plan case to create' },
+        draft: { type: 'boolean', description: 'run: try the unlocked draft (a trial run, never compared)' },
+        tabId,
+      },
+      required: ['action'],
+    },
+    run: async (a) => {
+      const project = a.project || 'default';
+      switch (a.action) {
+        case 'mode': {
+          if (!a.mode) return { ...(await sessionMode()), note: 'explore = you decide the steps; plan = only planned steps act on the page' };
+          const r = await bridge.request('setMode', { mode: a.mode, reason: a.reason || '' });
+          return { ...r, next: a.mode === 'plan' ? 'browser_plan action=list, then action=run plan=<id>' : 'explore as usual; save useful cases with browser_plan action=save' };
+        }
+        case 'list': {
+          const l = listPlans({ project: a.project });
+          return l.length ? l.map((p) => `${p.project}/${p.plan}: ${p.title} - ${p.latest}, ${p.cases} case(s), ${p.versions} version(s); last run ${p.lastRun}`).join('\n') : 'No plans yet. Save one with browser_plan action=save (or action=from_run from an earlier run).';
+        }
+        case 'show': return showPlan({ project, plan: a.plan, version: a.version });
+        case 'save': return savePlan({ project, plan: a.plan, title: a.title, description: a.description, evidence: a.evidence, cases: (a.cases || []).filter((c) => typeof c === 'object'), remove: a.remove });
+        case 'from_run': return fromRun({ project, plan: a.plan, run: a.run, cases: (a.cases || []).filter((c) => typeof c === 'string'), into: a.into || {} });
+        case 'lock': return lockPlan({ project, plan: a.plan });
+        case 'revise': return revisePlan({ project, plan: a.plan });
+        case 'compare': return compareRuns({ project, plan: a.plan, run: a.run, against: a.against }).text;
+        case 'run': {
+          if (!a.plan) throw new Error('plan is required: browser_plan action=list shows the plans');
+          const t0 = Date.now();
+          const r = await runPlan((m, p, t) => (m === 'fill' ? fillChecked(p, t) : bridge.request(m, p, t)),
+            { project, plan: a.plan, version: a.version, cases: (a.cases || []).filter((c) => typeof c === 'string'), draft: !!a.draft, tabId: a.tabId, evidence: a.evidence },
+            (action, params, ok, res) => logAction('sf-test-bridge (browser_plan run)', `browser_${action}`, params, ok, res));
+          return r.ok ? r.text : `${r.text}${await debugLogNote(t0)}`;
+        }
+        default: throw new Error('action must be mode, list, show, save, from_run, lock, revise, run or compare');
+      }
     },
   },
   {
@@ -681,7 +740,8 @@ const TOOLS = [
 // ---------------------------------------------------------------------------
 const INSTRUCTIONS = `SF Test Bridge: test Salesforce in the developer's own browser, with their own login, while they build (dev, sandboxes, POCs).
 REQUIRED: call browser_guide first, once per session. It holds the user's instructions (purpose, your role, rules, when to stop and ask). All other browser tools refuse until it has been read.
-Any command that changes data or the page also needs a brief agreed with the user (browser_brief); reading needs none.`;
+Any command that changes data or the page also needs a brief agreed with the user (browser_brief); reading needs none.
+Rechecks and regressions use plan mode: fixed test cases saved in a plan and run exactly as saved (browser_plan).`;
 const server = new Server({ name: 'sf-test-bridge', version: SERVER_VERSION }, { capabilities: { tools: {}, prompts: {} }, instructions: INSTRUCTIONS });
 
 // Guided start (a slash command in Claude Code): asks for what's missing,
@@ -722,7 +782,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const tool = TOOLS.find((t) => t.name === req.params.name);
   if (!tool) return { isError: true, content: [{ type: 'text', text: `unknown tool ${req.params.name}` }] };
-  const args = req.params.arguments || {};
+  // keys starting with "__" are set only by the server (e.g. __plan: a planned step)
+  const args = Object.fromEntries(Object.entries(req.params.arguments || {}).filter(([k]) => !k.startsWith('__')));
   // The user's instructions must be read first (once per session, and again after they change).
   const refusal = gate(tool.name, charterRead);
   if (refusal) {

@@ -69,7 +69,8 @@ Example of a good set of questions:
 2. **Orient**: `browser_status`; open the target with `browser_open` (your own window or tab group).
 3. **Test**: positive case first, then the negative and boundary cases that matter for the expectation.
 4. **Report**: a pass/fail table per expectation, evidence, what was not covered, and suggestions. Keep facts separate from opinions.
-5. **Clean up and finish**: delete what you created (if the brief allows), then `browser_end_session`.
+5. **Keep what works**: when cases passed and the user may want to recheck them later, offer to save them as a plan (section 7).
+6. **Clean up and finish**: delete what you created (if the brief allows), then `browser_end_session`.
 
 **Tools:**
 - `browser_snapshot` (refs for actions) and `browser_get_text` read the page as text. Every action result also reports the URL, toasts, field errors, the open modal, new console errors and failed requests.
@@ -87,3 +88,18 @@ Example of a good set of questions:
 - In console apps, **split view reuses the current workspace tab**.
 - A field shown read-only on a record page is filled through its inline-edit pencil (`browser_fill` with `submit: "Save"`).
 - On a page outside the allowed sites you can only leave: `browser_navigate` back or to an allowed URL, or `browser_close`.
+
+## 7. Explore mode and plan mode
+
+Every session starts in **explore mode** (the user can change the default in the extension): you decide the steps as you go. **Plan mode** is for checking again what already worked, with the same steps every time:
+
+- **When to use it**: the user asks to recheck something built earlier ("I built X last week, is it still fine?"), to run a regression after changes, or to "re-run what passed". Turn it on yourself with `browser_plan action=mode mode=plan` and a reason; the user can also turn it on in the extension popup.
+- **What changes**: only the steps of a saved plan act on the page (`browser_plan action=run`). Reading stays allowed. Any other click, fill or record action is refused.
+- **Do not improvise in plan mode.** A failed step is a result: report it as it is. A step that could not act (element not found, timeout) is retried once by the run itself; never try other steps instead. To test something new, add it to the plan or switch back to explore mode.
+
+**Workflow:**
+1. **Save cases** with `browser_plan action=save`, or promote the passed steps of an earlier run with `action=from_run`. One case per thing to check, each with a stable caseId (`TC01`), at least one `expect`, and `expected` in plain words.
+2. **Fresh data each run**: name records with `{{run}}`, add `save: "opp"` to the step that creates a record and use `{{opp.url}}` / `{{opp}}` later; add `cleanup` steps that delete what the case created.
+3. **Lock** (`action=lock`): the version becomes the baseline.
+4. **Run** (`action=run`): every case runs as saved; the result says what changed since the last run (newly failing, fixed, still failing, flaky). Report it as a table.
+5. **Behaviour changed on purpose?** `action=revise`, change the cases, lock again. Never edit results to make a run pass.

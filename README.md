@@ -1,16 +1,17 @@
 <p align="center">
-  <img src="docs/images/hero.png" alt="SF Test Bridge: Claude Code tests your Salesforce org in your own browser, with your own login" width="100%">
+  <img src="docs/images/hero.png" alt="SF Test Bridge: your AI agent tests your Salesforce org in your own browser, with your own login" width="100%">
 </p>
 
 <h1 align="center">SF Test Bridge</h1>
 
 <p align="center">
-  <b>Let Claude Code test Salesforce in your own Chrome or Edge, with the logins and SSO sessions you already have.</b>
+  <b>Let your AI agent test Salesforce in your own Chrome or Edge, with the logins and SSO sessions you already have.</b><br>
+  Works with Claude Code, GitHub Copilot in VS Code, or any agent that supports MCP.
 </p>
 
 <p align="center">
   <a href="https://github.com/rohit-kumar-g/sf-test-bridge/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rohit-kumar-g/sf-test-bridge/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/rohit-kumar-g/sf-test-bridge/releases"><img alt="Release" src="https://img.shields.io/github/v/release/rohit-kumar-g/sf-test-bridge?sort=semver"></a>
+  <a href="https://www.npmjs.com/package/sf-test-bridge"><img alt="npm" src="https://img.shields.io/npm/v/sf-test-bridge"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Node.js 20+" src="https://img.shields.io/badge/node-%3E%3D20-339933">
   <img alt="Chrome / Edge 120+" src="https://img.shields.io/badge/chrome%20%7C%20edge-120%2B-4285F4">
@@ -32,21 +33,22 @@
 
 AI coding agents are good at writing Salesforce code, but checking the result means clicking through the org. Embedded and automated browsers break on SSO and MFA logins, and handing an agent your password is not an option.
 
-SF Test Bridge connects Claude Code to **the browser you already use**. Claude opens its own tabs next to yours, reads Lightning pages as text, fills fields by their label, runs whole test cases, and explains what your automation changed, all inside your existing session. It never logs in and never sees a password.
+SF Test Bridge connects your AI agent (Claude Code, GitHub Copilot in VS Code, or any MCP client) to **the browser you already use**. The agent opens its own tabs next to yours, reads Lightning pages as text, fills fields by their label, runs whole test cases, and explains what your automation changed, all inside your existing session. It never logs in and never sees a password.
 
-It's built for the **developer's inner loop**: build in a sandbox, developer or scratch org, then have Claude check that it works.
+It's built for the **developer's inner loop**: build in a sandbox, developer or scratch org, then have the agent check that it works.
 
 ## Features
 
 | | |
 |---|---|
-| **Your real browser** | Works in your own Chrome or Edge profile: SSO, MFA and every org you're logged into. Claude gets its own window and tab group, so your tabs stay yours. |
+| **Your real browser** | Works in your own Chrome or Edge profile: SSO, MFA and every org you're logged into. The agent gets its own window and tab group, so your tabs stay yours. |
 | **Lightning-aware actions** | Reads pages as text (shadow DOM and iframes included), fills fields by label (picklists, lookups, dates, multi-selects), clicks record actions, moves the Path. |
 | **Test cases in one call** | `browser_steps` runs a whole test case with expected results and returns PASS/FAIL per step, plus annotated screenshots as evidence and a review dashboard. |
+| **Plan mode for rechecks** | Save the cases that passed as a plan, then re-run them exactly as saved after your next change. Each run says what is newly failing, fixed or flaky. Switch it on from the extension, or let the agent switch it on for a regression. |
 | **What changed, and why** | From Salesforce debug logs: each field's before → after and what set it (a flow element, an Apex line, a workflow rule or your input), with a timeline and a shareable `trace.md`. |
 | **Capture any change** | Catch the logs of an API call, an integration, a scheduled flow or a colleague's edit. Add logging for **any user**: integration and API-only users, Automated Process, guest and portal users. |
 | **Verify your deployment** | `sf_verify_change` reads your git diff and checks each change in the real org: deployed, matches the source, on the layout, and shows on the form. |
-| **Safe by design** | Production is read-only for agents, destructive actions need your click, agents must follow your rules and agree a brief before changing data, and site lists limit where Claude can act. |
+| **Safe by design** | Production is read-only for agents, destructive actions need your click, agents must follow your rules and agree a brief before changing data, and site lists limit where the agent can act. |
 | **Local only** | Everything runs on your machine over `127.0.0.1`. Logs and evidence never leave it. |
 
 <p align="center">
@@ -58,21 +60,58 @@ It's built for the **developer's inner loop**: build in a sandbox, developer or 
 
 ```mermaid
 flowchart LR
-  A["Claude Code<br/>(or any MCP client)"] -- stdio --> B["MCP server + hub<br/>Node.js, on your machine"]
+  A["Your AI agent<br/>Claude Code, Copilot, any MCP client"] -- stdio --> B["MCP server + hub<br/>Node.js, on your machine"]
   B -- "ws://127.0.0.1" --> C["Browser extension<br/>Chrome / Edge"]
   C --> D["Your Salesforce tabs<br/>your login, your SSO"]
   B -. "your own sf CLI login<br/>(optional, debug logs)" .-> E[("Salesforce<br/>debug logs")]
 ```
 
-- The **extension** acts only on tabs Claude opened or tabs you share, using Chrome's debugger API so clicks and typing behave like a real user's.
-- The **MCP server** gives Claude the tools, enforces the safety rules, and runs a small hub so several Claude sessions can share one browser, each in its own lane.
+- The **extension** acts only on tabs the agent opened or tabs you share, using Chrome's debugger API so clicks and typing behave like a real user's.
+- The **MCP server** gives the agent its tools, enforces the safety rules, and runs a small hub so several agent sessions can share one browser, each in its own lane.
 - **Debug logs** are optional and read through your own Salesforce CLI login. The browser session is never used for that.
 
 ## Quick start
 
-**Requirements:** [Node.js](https://nodejs.org) 20+, Chrome or Edge 120+, and [Claude Code](https://claude.com/claude-code) (or another MCP client).
+**Requirements:** [Node.js](https://nodejs.org) 20+, Chrome or Edge 120+, and an AI agent that supports MCP: [Claude Code](https://claude.com/claude-code), GitHub Copilot in VS Code, or another MCP client.
 
-**1. Get the code**
+**1. Get the browser extension**
+
+```bash
+npx -y sf-test-bridge extension
+```
+
+It copies the extension to `~/.sf-test-bridge/extension` and prints the folder. Open `chrome://extensions` (or `edge://extensions`), turn on **Developer mode**, click **Load unpacked** and choose that folder. Its ID is always `kokfnnhacmipalbbndbpnbhpfhilopef`; the MCP server accepts only that ID.
+
+**2. Add the MCP server to your AI agent.** For Claude Code, once for all your projects:
+
+```bash
+# macOS / Linux
+claude mcp add --scope user browser -- npx -y sf-test-bridge
+
+# Windows
+claude mcp add --scope user browser -- cmd /c npx -y sf-test-bridge
+```
+
+For GitHub Copilot in VS Code, add it to `.vscode/mcp.json` (or your user MCP settings):
+
+```json
+{ "servers": { "browser": { "type": "stdio", "command": "npx", "args": ["-y", "sf-test-bridge"] } } }
+```
+
+Other MCP clients take the same command: `{ "mcpServers": { "browser": { "command": "npx", "args": ["-y", "sf-test-bridge"] } } }`.
+
+**3. Restart your agent and check.** The extension's toolbar icon shows **on** when it's connected. Ask the agent to *"run browser_doctor"*: it checks the setup and says what to fix.
+
+**4. Log in to Salesforce yourself** in that browser, then ask your agent something like:
+
+> Open my org, create an Account named Test Co, and check that it saved.
+
+**Optional: debug logs.** Log the Salesforce CLI into your org (`sf org login web`), then use **Debug logs → Set up…** in the extension popup. See [Debug logs](docs/debug-logs.md).
+
+**Updating.** `npx -y` always runs the latest version of the server. When it changes, run `npx -y sf-test-bridge extension` again and reload the extension on `chrome://extensions`; `browser_doctor` tells you when the two versions differ.
+
+<details>
+<summary><b>Install from source instead</b> (to change the code, or without npm)</summary>
 
 ```bash
 git clone https://github.com/rohit-kumar-g/sf-test-bridge.git
@@ -80,23 +119,14 @@ cd sf-test-bridge/mcp-server
 npm install
 ```
 
-**2. Load the extension.** Open `chrome://extensions` (or `edge://extensions`), turn on **Developer mode**, click **Load unpacked** and choose the `extension/` folder. Its ID is always `kokfnnhacmipalbbndbpnbhpfhilopef`; the MCP server accepts only that ID.
-
-**3. Register the MCP server** once for all your projects, with the full path on your machine:
+Load the `extension/` folder with **Load unpacked**, and register the server with its full path:
 
 ```bash
 claude mcp add --scope user browser -- node /path/to/sf-test-bridge/mcp-server/src/index.js
 ```
 
-Other MCP clients take the same command: `{ "mcpServers": { "browser": { "command": "node", "args": ["/path/to/sf-test-bridge/mcp-server/src/index.js"] } } }`. Inside this repository, `.mcp.json` (Claude Code) and `.vscode/mcp.json` (VS Code) already register it.
-
-**4. Restart Claude Code and check.** The extension's toolbar icon shows **on** when it's connected. Ask Claude to *"run browser_doctor"*: it checks the setup and says what to fix.
-
-**5. Log in to Salesforce yourself** in that browser, then ask Claude something like:
-
-> Open my org, create an Account named Test Co, and check that it saved.
-
-**Optional: debug logs.** Log the Salesforce CLI into your org (`sf org login web`), then use **Debug logs → Set up…** in the extension popup. See [Debug logs](docs/debug-logs.md).
+Inside the repository, `.mcp.json` (Claude Code) and `.vscode/mcp.json` (VS Code) already register it. To update: `git pull`, reload the extension, restart your agent.
+</details>
 
 ### Example: one test case in one call
 
@@ -113,7 +143,7 @@ Other MCP clients take the same command: `{ "mcpServers": { "browser": { "comman
 - **No credentials, ever.** The bridge never logs in, never types into password fields and blocks cookie access. It only works inside sessions you opened.
 - **Your rules first.** Every agent session must read your instructions (`~/.sf-test-bridge/charter.md`) before any browser tool works, and agree a **brief** with you before changing data.
 - **Production is read-only** for agents until you allow writes for a set time. **Delete, Merge, Convert, Change Owner and mass updates** wait for your click in the popup, in any org.
-- **Allowed and blocked sites.** By default Claude works on record, list and app pages; Setup, builders and developer tools are blocked.
+- **Allowed and blocked sites.** By default the agent works on record, list and app pages; Setup, builders and developer tools are blocked.
 - **Pause** in the popup stops everything at once.
 
 Full details: [Safety, privacy and allowed sites](docs/safety.md).
@@ -122,10 +152,10 @@ Full details: [Safety, privacy and allowed sites](docs/safety.md).
 
 Each person installs it on their own machine (steps above); nobody shares logins.
 
-- **Same rules for every agent.** Keep one `charter.md` in a team repo and point everyone at it: `claude mcp add --scope user -e BROWSER_BRIDGE_CHARTER=/path/to/team/charter.md browser -- node …/index.js`
+- **Same rules for every agent.** Keep one `charter.md` in a team repo and point everyone at it: `claude mcp add --scope user -e BROWSER_BRIDGE_CHARTER=/path/to/team/charter.md browser -- npx -y sf-test-bridge`
 - **Central settings.** IT can set the site lists, block production writes and turn off setup reading through Chrome policy ([`extension/managed_schema.json`](extension/managed_schema.json)).
 - **Never share** `evidence/`, `logs/` or the debug log cache: they can contain customer data from the org.
-- **Updating:** `git pull`, reload the extension, restart Claude Code. `browser_doctor` warns when the extension and server versions differ.
+- **Updating:** `npx -y sf-test-bridge extension` again and reload the extension (from source: `git pull`, reload, restart your agent). `browser_doctor` warns when the extension and server versions differ.
 
 ## Documentation
 
@@ -135,7 +165,7 @@ Each person installs it on their own machine (steps above); nobody shares logins
 | [Safety, privacy and allowed sites](docs/safety.md) | Agent instructions and briefs, production and destructive actions, site lists, logs |
 | [Debug logs, change trace and capture](docs/debug-logs.md) | Root cause of failures, what changed and why, capturing any user's changes |
 | [Checking your changes against the org](docs/org-checks.md) | `sf_verify_change`, reading an object's setup |
-| [Configuration, sessions and the command line](docs/configuration.md) | Environment variables, several Claude sessions, the CLI |
+| [Configuration, sessions and the command line](docs/configuration.md) | Environment variables, several agent sessions, the CLI |
 
 ## Limits
 

@@ -48,7 +48,8 @@ A few end-to-end tests need custom fixtures (a screen flow, an LWC action, custo
 | Path | What it is |
 |---|---|
 | `extension/` | The browser extension (Manifest V3): background worker, content script, popup, site policy |
-| `mcp-server/src/` | The MCP server (`index.js`), the local hub, the CLI, the step runner, debug logs and change trace, the evidence store |
+| `mcp-server/src/` | The MCP server (`index.js`), the npm command (`bin.js`), the local hub, the CLI, the step runner, debug logs and change trace, the evidence store |
+| `tools/` | Maintainer scripts (the package check) |
 | `dashboard/` | Evidence dashboard (no dependencies) |
 | `docs/` | User documentation |
 | `tests/` | Offline tests, fixtures and the end-to-end Salesforce suite |
@@ -59,7 +60,16 @@ A few end-to-end tests need custom fixtures (a screen flow, an LWC action, custo
 - **Keep user-facing text short and plain** (popup, tool results). Ids, levels and details belong in the logs.
 - **No personal or org data in the repository:** no org addresses, usernames, emails, customer data, evidence or logs. Test fixtures must be scrubbed.
 - Update the docs in `docs/` and the [CHANGELOG](CHANGELOG.md) (under a new or `Unreleased` heading) in the same pull request.
-- Bump the version in **both** `extension/manifest.json` and `mcp-server/package.json` for a release; `browser_doctor` compares them.
+- Keep one version in `package.json`, `mcp-server/package.json` and `extension/manifest.json`, and the same dependencies in both `package.json` files; `npm run check-package` and CI check this. A Dependabot update to `mcp-server/package.json` needs the same change in the root `package.json`.
+
+## Releasing
+
+The npm package is published from the repository root (`package.json` there); `mcp-server/package.json` is private and only used for development and tests.
+
+1. Bump the version in the three files above and add a CHANGELOG section.
+2. `npm test` and `npm run check-package` (it lists what would be published and refuses files that git doesn't track).
+3. From a clean checkout of `main`: `npm publish` (it runs the package check again first).
+4. Tag the release (`git tag -a vX.Y.Z`), push the tag, and create the GitHub release from the CHANGELOG section.
 
 ## Pull requests
 
