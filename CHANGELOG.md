@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The extension and the MCP server share one version number.
 
+## [0.6.0] - 2026-12-14
+
+### Added
+- **Guided mode**: you do every click, the agent shows you where. On the page itself the agent highlights the element, draws an arrow from a card that says what to do and why, and offers text to type or search with **Copy** and **Paste & search**. You just do the step: the extension sees it (a click on the element, Enter or Space, typing the text from the card, a changed value, Paste & search) and tells the agent, with no button to press. **Stop** ends the guidance. The answers: `clicked`, `pasted`, `entered`, `typed`, `changed`, `stopped`, `navigated`, `gone`.
+  - Every command that acts on the page is refused in guided mode, even ones that look harmless: an allow list of reading commands decides, and planned steps get no exception.
+  - Only you can turn guided mode off (in the popup). An agent can turn it on; ending its session does not end it.
+  - The site lists don't apply to reading and highlighting in the session's tabs, so the agent can guide you through Setup. Lists set by your organization's policy still apply.
+  - The card's buttons respond only to real clicks, and Paste & search pastes only the text shown on the card, never into a password field.
+- `browser_highlight`: show, wait for the user's answer, clear. Works in every mode.
+- **JS paths** as targets (`jsPath`), as DevTools "Copy JS path" gives them. Only element lookups are accepted; the path is parsed, never run.
+- Popup: each Claude session has a mode picker (Explore, Plan, Guided); new sessions can start in guided mode.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
@@ -64,6 +76,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - First public release: MCP server, Chrome/Edge extension and evidence dashboard. Claude reads pages as text, fills fields by label, runs test cases in one call and saves annotated screenshots as test evidence.
 
+[0.6.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.1.0...v0.2.0

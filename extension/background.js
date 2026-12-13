@@ -15,8 +15,11 @@
 // A "Pause" switch in the popup rejects every command and detaches debuggers.
 // Site lists (popup): Claude may only act on pages whose URL is in the allow
 // list (when one is set) and not in the block list - see sitepolicy.js.
+// Guided mode (guided.js): the user does every click; Claude reads the page
+// and shows where to act (highlight). Nothing that acts on the page runs,
+// and the user's own site lists don't limit reading and highlighting.
 
-importScripts('sitepolicy.js', 'planmode.js');
+importScripts('sitepolicy.js', 'planmode.js', 'guided.js');
 
 const DEFAULT_PORT = 17345;
 const PING_MS = 20_000;
@@ -45,18 +48,19 @@ const S = {
   managed: {}, // Chrome enterprise policy (chrome.storage.managed): allowList, blockList, productionWrites, orgSetupReading
   closeOnEnd: false, // when a lane ends: close its tabs (true) or only release them
   laneIdleMin: 30, // end a lane after this many idle minutes (0 = never)
-  defaultMode: 'explore', // mode of new agent sessions: explore | plan (planmode.js)
+  defaultMode: 'explore', // mode of new agent sessions: explore | plan | guided (planmode.js)
   // tab ownership: chrome.storage.local so it survives extension reloads;
   // cleared on browser startup because tab ids are reused across sessions.
   controlled: {}, // tabId -> 'claude' | 'user' | 'child'
   owner: {}, // tabId -> lane id (session); missing = shared by the user, not claimed yet
   lanes: {}, // lane id -> { id, label, keep, lastTabId, windowId, color, since, lastSeen }
   groups: {}, // `${windowId}|${laneId}` -> groupId
+  guidedKeep: {}, // lane id -> mode: a guided session that ended without the user; it comes back guided
   // per extension load (storage.session is wiped by a reload): stale content
   // scripts from a previous load are replaced instead of reused.
   boot: null,
 };
-const TAB_KEYS = ['controlled', 'owner', 'lanes', 'groups'];
+const TAB_KEYS = ['controlled', 'owner', 'lanes', 'groups', 'guidedKeep'];
 const ready = (async () => {
   const l = await chrome.storage.local.get(['port', 'paused', 'openMode', 'allowList', 'blockList', 'sitesDefaultsVersion', 'orgConsent', 'orgTypeOverride', 'prodWrites', 'closeOnEnd', 'laneIdleMin', 'defaultMode', ...TAB_KEYS]);
   Object.assign(S, Object.fromEntries(Object.entries(l).filter(([, v]) => v !== undefined)));
@@ -82,11 +86,14 @@ const saveSession = () => chrome.storage.local.set(Object.fromEntries(TAB_KEYS.m
 // ---------------------------------------------------------------------------
 // site allow / block lists
 // ---------------------------------------------------------------------------
-const sites = { allow: SitePolicy.compile([]), block: SitePolicy.compile([]) };
+const sites = { allow: SitePolicy.compile([]), block: SitePolicy.compile([]), policyAllow: SitePolicy.compile([]), policyBlock: SitePolicy.compile([]) };
 function compileSites() {
   // lists set by the organization's policy replace the user's own
   sites.allow = SitePolicy.compile(Array.isArray(S.managed.allowList) ? S.managed.allowList : S.allowList);
   sites.block = SitePolicy.compile(Array.isArray(S.managed.blockList) ? S.managed.blockList : S.blockList);
+  // guided mode: only the organization's lists
+  sites.policyAllow = SitePolicy.compile(Array.isArray(S.managed.allowList) ? S.managed.allowList : []);
+  sites.policyBlock = SitePolicy.compile(Array.isArray(S.managed.blockList) ? S.managed.blockList : []);
 }
 // ---------------------------------------------------------------------------
 // organization policy (Chrome enterprise: storage.managed, see managed_schema.json)
@@ -101,11 +108,21 @@ chrome.storage.onChanged.addListener(async (_changes, area) => {
   compileSites();
 });
 const siteCheck = (url) => SitePolicy.check(url, sites.allow, sites.block);
+// Guided mode: the user makes every click, so the session may read and mark
+// any page in its own tabs. Lists set by the organization's policy still apply.
+const isGuided = (lane) => lane?.mode?.mode === 'guided';
+function siteCheckLane(lane, url) {
+  if (!isGuided(lane)) return siteCheck(url);
+  const c = SitePolicy.check(url, sites.policyAllow, sites.policyBlock);
+  return c.allowed ? { allowed: true, reason: 'guided mode' } : { ...c, reason: `${c.reason}, set by your organization's policy` };
+}
+// For a tab: by the mode of the session that owns it.
+const siteCheckFor = (tabId, url) => siteCheckLane(S.lanes[S.owner[tabId]], url);
 const siteRefusal = (url, why) => `${url} is outside the sites the user allows Claude to work on (${why}). `
   + 'Nothing was done on that page. The user manages the allowed and blocked sites in the SF Test Bridge popup.';
 class SiteBlocked extends Error {}
-function assertSite(url) {
-  const c = siteCheck(url);
+function assertSite(url, lane = null) {
+  const c = lane ? siteCheckLane(lane, url) : siteCheck(url);
   if (!c.allowed) throw new SiteBlocked(siteRefusal(url, c.reason));
 }
 // ---------------------------------------------------------------------------
@@ -204,7 +221,7 @@ async function uiApiGet(host, path) {
 async function onTabUrl(details) {
   if (details.frameId !== 0) return;
   await ready;
-  if (!S.controlled[details.tabId] || siteCheck(details.url).allowed) return;
+  if (!S.controlled[details.tabId] || siteCheckFor(details.tabId, details.url).allowed) return;
   // A command is running on the tab (e.g. navigating away from the blocked
   // page; App Builder changes its URL while it loads): detaching now would
   // hide a "Leave site?" dialog from it. handle() detaches when it ends.
@@ -329,7 +346,11 @@ function laneOf(params) {
       id, label: String(s?.label || 'Claude').slice(0, 40), keep: s ? !!s.keep : true, agent: !!s?.agent,
       lastTabId: null, windowId: null, color: LANE_COLORS.find((c) => !used.has(c)) || 'grey', since: Date.now(),
       ...(s?.agent && S.defaultMode === 'plan' ? { mode: PlanMode.makeMode('plan', 'user', 'new sessions start in plan mode (extension settings)') } : {}),
+      ...(s?.agent && S.defaultMode === 'guided' ? { mode: PlanMode.makeMode('guided', 'user', 'new sessions start in guided mode (extension settings)') } : {}),
     };
+    // A guided session that ended itself (or went idle) comes back guided:
+    // ending the session is no way out of guided mode.
+    if (S.guidedKeep[id]) { lane.mode = S.guidedKeep[id]; delete S.guidedKeep[id]; }
   }
   lane.lastSeen = Date.now();
   return lane;
@@ -341,6 +362,8 @@ function laneOf(params) {
 class BriefRequired extends Error {}
 // A session in plan mode tried to act outside its plan (planmode.js).
 class PlanModeOnly extends Error {}
+// A session in guided mode tried to act on the page (guided.js).
+class GuidedOnly extends Error {}
 // Commands that change data or the page need a brief with data: "write".
 // verb: a destructive action word (Delete, Mass Update, ...) when it is one.
 function requireWrite(params, what, verb = null) {
@@ -422,6 +445,8 @@ async function endLane(laneId, { closeTabs = S.closeOnEnd, why = '' } = {}) {
     else { await chrome.tabs.ungroup(t).catch(() => {}); released.push(t); }
   }
   delete S.lanes[laneId];
+  if (isGuided(lane) && why !== 'ended by the user') S.guidedKeep[laneId] = lane.mode;
+  for (const [k, m] of Object.entries(S.guidedKeep)) if (Date.now() - Date.parse(m.since || 0) > 7 * 86_400_000) delete S.guidedKeep[k];
   for (const k of Object.keys(S.groups)) if (k.endsWith(`|${laneId}`)) delete S.groups[k];
   await saveSession();
   return { session: lane?.label || laneId, ended: true, why, closedTabs: closed, releasedTabs: released };
@@ -534,8 +559,9 @@ async function tabFor(params, { anySite = false } = {}) {
   lane.lastTabId = tabId;
   saveSession();
   if (!anySite) {
-    assertSite(tab.url || tab.pendingUrl);
-    assertBriefOrg(lane, tab.url || tab.pendingUrl);
+    assertSite(tab.url || tab.pendingUrl, lane);
+    // guided mode: the user goes where they decide (no site or org limit on reading)
+    if (!isGuided(lane)) assertBriefOrg(lane, tab.url || tab.pendingUrl);
   }
   return tab;
 }
@@ -776,8 +802,8 @@ async function inject(tabId, frameIds) {
   if (!frameIds) {
     // never put the content script into a frame on a blocked site
     const all = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null)) || [];
-    if (all.some((f) => !siteCheck(f.url).allowed)) {
-      frameIds = all.filter((f) => siteCheck(f.url).allowed).map((f) => f.frameId);
+    if (all.some((f) => !siteCheckFor(tabId, f.url).allowed)) {
+      frameIds = all.filter((f) => siteCheckFor(tabId, f.url).allowed).map((f) => f.frameId);
       if (!frameIds.length) return;
     }
   }
@@ -787,7 +813,7 @@ async function inject(tabId, frameIds) {
   await t(chrome.scripting.executeScript({
     target, func: (boot) => { if (globalThis.__cbb && globalThis.__cbbBoot !== boot) delete globalThis.__cbb; }, args: [S.boot],
   })).catch(() => {});
-  await t(chrome.scripting.executeScript({ target, files: ['content.js'] }))
+  await t(chrome.scripting.executeScript({ target, files: ['guided.js', 'content.js'] }))
     .catch(() => {}); // some frames (chrome-error://, sandboxed) refuse; ignore
   await t(chrome.scripting.executeScript({ target, func: (boot) => { globalThis.__cbbBoot = boot; }, args: [S.boot] })).catch(() => {});
 }
@@ -798,7 +824,7 @@ async function callFrame(tabId, frameId, method, params = {}) {
   await ready;
   checkRun(tabId);
   const fr = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => null);
-  if (fr && !siteCheck(fr.url).allowed) throw new SiteBlocked(`frame ${frameId}: ${siteRefusal(fr.url, siteCheck(fr.url).reason)}`);
+  if (fr && !siteCheckFor(tabId, fr.url).allowed) throw new SiteBlocked(`frame ${frameId}: ${siteRefusal(fr.url, siteCheckFor(tabId, fr.url).reason)}`);
   const run = () => withTimeoutFn(chrome.scripting.executeScript({
     target: { tabId, frameIds: [frameId] },
     func: (m, p, boot) => (globalThis.__cbb && globalThis.__cbbBoot === boot
@@ -821,7 +847,7 @@ async function callFrame(tabId, frameId, method, params = {}) {
 async function frames(tabId) {
   const all = (await chrome.webNavigation.getAllFrames({ tabId })) || [{ frameId: 0, parentFrameId: -1, url: '' }];
   return all
-    .filter((f) => f.frameId === 0 || (!f.errorOccurred && /^(https?|file|about):/.test(f.url) && f.url !== 'about:blank' && siteCheck(f.url).allowed))
+    .filter((f) => f.frameId === 0 || (!f.errorOccurred && /^(https?|file|about):/.test(f.url) && f.url !== 'about:blank' && siteCheckFor(tabId, f.url).allowed))
     .sort((a, b) => (a.frameId === 0 ? -1 : b.frameId === 0 ? 1 : a.frameId - b.frameId));
 }
 const prefixFor = (frameId) => (frameId ? `f${frameId}` : '');
@@ -844,6 +870,8 @@ function parseRef(ref) {
 // If the target is still missing after a short wait, scroll the page (or the
 // open modal) step by step: Lightning only renders sections near the viewport.
 async function locate(tabId, target) {
+  // a JS path is parsed here, never run (guided.js)
+  if (target.jsPath && !target.jsSteps) target = { ...target, jsSteps: GuidedMode.parseJsPath(target.jsPath) };
   const timeoutMs = target.timeoutMs ?? 5000;
   const deadline = Date.now() + timeoutMs;
   const scrollFrom = Date.now() + Math.min(1500, timeoutMs);
@@ -897,12 +925,12 @@ async function locateOnce(tabId, target) {
     if (!el) throw new Error(`ref ${target.ref} is stale or gone. Take a new browser_snapshot.`);
     return { frameId, params: { ref, prefix: prefixFor(frameId) }, el };
   }
-  if (!target.selector && !target.text) throw new Error('give a target: ref (from browser_snapshot), selector, or text');
+  if (!target.selector && !target.text && !target.jsSteps) throw new Error('give a target: ref (from browser_snapshot), selector, jsPath or text');
   const list = target.frame != null ? [{ frameId: Number(target.frame) }] : await frames(tabId);
   let lastErr = null;
   for (const f of list) {
     const el = await callFrame(tabId, f.frameId, 'find', {
-      selector: target.selector, text: target.text, exact: target.exact, role: target.role,
+      selector: target.selector, text: target.text, jsSteps: target.jsSteps, exact: target.exact, role: target.role,
       scope: target.scope || 'auto', within: target.within, index: target.index, prefix: prefixFor(f.frameId),
     }).catch((e) => { if (/out of range|no section, card/.test(e.message)) lastErr = e; return null; });
     if (el) {
@@ -911,9 +939,9 @@ async function locateOnce(tabId, target) {
     }
   }
   if (lastErr) throw lastErr;
-  throw new Error(`no element matches ${JSON.stringify(target.selector ? { selector: target.selector } : { text: target.text, within: target.within, role: target.role })} in any frame`);
+  throw new Error(`no element matches ${JSON.stringify(target.jsSteps ? { jsPath: target.jsPath } : target.selector ? { selector: target.selector } : { text: target.text, within: target.within, role: target.role })} in any frame`);
 }
-const describeTarget = (t) => (t.ref ? `ref ${t.ref}` : t.selector ? `selector ${t.selector}` : `"${t.text}"${t.role ? ` (${[].concat(t.role).join('/')})` : ''}`);
+const describeTarget = (t) => (t.ref ? `ref ${t.ref}` : t.jsPath ? `jsPath ${String(t.jsPath).slice(0, 120)}` : t.selector ? `selector ${t.selector}` : `"${t.text}"${t.role ? ` (${[].concat(t.role).join('/')})` : ''}`);
 const describeEl = (el) => `${el.role} "${el.name || ''}" (${el.ref})`;
 // Warn when a text/selector target matched several elements.
 const ambiguity = (el, target) => (el?.matchCount > 1 && !target.index
@@ -1585,6 +1613,107 @@ async function fillFieldKind(tabId, spec, loc) {
 // ---------------------------------------------------------------------------
 // commands
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// guided mode: highlights on the page and the user's answers
+// ---------------------------------------------------------------------------
+// One highlight per tab. The page sends the user's answer (clicked the
+// highlighted element, typed or pasted the text, changed the value, Stop) as a runtime message;
+// only real clicks of the user count (isTrusted, checked in content.js).
+const guides = new Map(); // tabId -> { id, frameId, url, at, events: [{type, at, url}] }
+const GUIDE_END = new Set(['clicked', 'pasted', 'entered', 'typed', 'changed', 'stopped', 'gone', 'navigated', 'closed']);
+const saveGuides = () => chrome.storage.session.set({ guides: Object.fromEntries(guides) }).catch(() => {});
+chrome.storage.session.get('guides').then(({ guides: g }) => { for (const [k, v] of Object.entries(g || {})) guides.set(Number(k), v); }, () => {});
+async function clearGuide(tabId) {
+  const had = guides.delete(tabId);
+  if (had) saveGuides();
+  const all = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null)) || [];
+  await Promise.all(all.map((f) => chrome.scripting.executeScript({
+    target: { tabId, frameIds: [f.frameId] }, func: () => globalThis.__cbb?.call('guideClear', {}),
+  }).catch(() => {})));
+  return had;
+}
+// What the user did, for the agent.
+const GUIDE_SAYS = {
+  clicked: 'The user clicked the highlighted element.',
+  pasted: 'The user used Paste & search.',
+  entered: 'The user pressed Enter in the highlighted field.',
+  typed: 'The user typed the text from the card into the field.',
+  changed: 'The user changed the value of the highlighted element.',
+  stopped: 'The user clicked Stop: they don\'t want to go on. Do nothing more on the page; ask them what they want.',
+  gone: 'The highlighted element went away (the page changed). Read the page again before the next step.',
+  navigated: 'The page changed: the user went somewhere else. Read the page before the next step.',
+  closed: 'The user closed the tab.',
+};
+function guideAnswer(g, tab) {
+  const last = g.events.filter((e) => GUIDE_END.has(e.type)).pop();
+  return {
+    user: last.type, says: GUIDE_SAYS[last.type], afterMs: last.at - g.at,
+    ...(g.events.some((e) => e.type === 'copied') ? { copied: true } : {}),
+    ...(tab ? { url: tab.url, title: tab.title } : {}),
+  };
+}
+// Wait for the user's answer to the tab's highlight (or a page change).
+async function waitGuide(tabId, waitMs) {
+  const g = guides.get(tabId);
+  if (!g) return { user: 'none', says: 'No highlight is shown on this tab: show one first (browser_highlight).' };
+  const deadline = Date.now() + Math.min(Math.max(0, Number(waitMs) || 0), 600_000);
+  for (;;) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) {
+      g.events.push({ type: 'closed', at: Date.now() });
+      guides.delete(tabId);
+      saveGuides();
+      return guideAnswer(g, null);
+    }
+    if (g.events.some((e) => GUIDE_END.has(e.type))) return guideAnswer(g, tab);
+    if (tab.url && g.url && tab.url !== g.url) {
+      g.events.push({ type: 'navigated', at: Date.now(), url: tab.url });
+      saveGuides();
+      return guideAnswer(g, tab);
+    }
+    if (Date.now() >= deadline) {
+      return { user: 'waiting', says: 'No answer yet; the highlight stays on the page. Wait again (action=wait), or change it.', ...(g.events.some((e) => e.type === 'copied') ? { copied: true } : {}) };
+    }
+    step(tabId, 'waiting for the user');
+    await sleep(250);
+  }
+}
+// The page's answer (content.js). Only from the frame of a controlled tab
+// that shows that very highlight.
+const FROM_PAGE = new Set(['clicked', 'entered', 'typed', 'changed', 'stopped', 'gone', 'copied', 'paste']);
+async function onGuideEvent(msg, sender) {
+  const tabId = sender.tab?.id;
+  const g = tabId != null && S.controlled[tabId] ? guides.get(tabId) : null;
+  if (!g || msg.id !== g.id || sender.frameId !== g.frameId) return { ok: false, error: 'This highlight is no longer active.' };
+  const type = String(msg.type || '');
+  if (!FROM_PAGE.has(type) || g.events.length >= 50) return { ok: false };
+  let out = { ok: true };
+  if (type === 'paste') out = await guidePaste(tabId, g);
+  const event = type === 'paste' ? (out.ok ? 'pasted' : null) : type;
+  if (event) {
+    g.events.push({ type: event, at: Date.now(), url: sender.tab.url });
+    saveGuides();
+  }
+  // the user's answer goes to the traffic log (no page content)
+  send({ type: 'popup-action', cmd: 'guidedAnswer', args: { tabId, answer: type }, ok: out.ok, error: out.error });
+  return out;
+}
+// "Paste & search", clicked by the user: types the text saved when the
+// highlight was shown (never text sent by the page) into the field the page
+// just focused, with trusted key events, then Enter.
+async function guidePaste(tabId, g) {
+  if (!g.paste) return { ok: false, error: 'Nothing to paste.' };
+  if (await anyFrame(tabId, 'activeIsPassword').catch(() => false)) return { ok: false, error: 'Not into a password field.' };
+  try {
+    await cdp(tabId, 'Input.insertText', { text: g.paste }, 10_000);
+    if (g.submit) await pressKey(tabId, 'Enter');
+  } catch {
+    // no debugger (another one is attached): type through the page
+    try { await callFrame(tabId, g.frameId, 'guidePasteDom', {}); } catch (e) { return { ok: false, error: 'Could not paste here. Use Copy.' }; }
+  }
+  return { ok: true };
+}
+
 const commands = {
   async status(p = {}) {
     await ready;
@@ -1714,15 +1843,20 @@ const commands = {
     return { brief: lane.brief, note: lane.brief.data === 'write' ? 'Writes allowed in this org for this session.' : 'Read-only: writes stay refused until a new brief allows them.' };
   },
 
-  // Switch the session between explore and plan mode (planmode.js).
+  // Switch the session between explore, plan and guided mode (planmode.js).
+  // Claude may turn guided mode on; only the user turns it off (popup).
   async setMode(p) {
     await ready;
     const lane = laneOf(p);
     const m = PlanMode.makeMode(p.mode, 'agent', p.reason);
     if (m.error) throw new Error(m.error);
+    if (isGuided(lane) && m.mode !== 'guided') {
+      throw new GuidedOnly(`This session is in guided mode${lane.mode.by === 'user' ? ', turned on by the user' : ''}. Only the user can turn it off, in the extension popup. Ask them if you need to act on the page yourself.`);
+    }
     lane.mode = m;
     await saveSession();
-    return { mode: m.mode, note: m.mode === 'plan' ? 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.' : 'Explore mode.' };
+    const note = { plan: 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.', guided: 'Guided mode: the user does every click; show them where with browser_highlight. Only the user can turn it off.' }[m.mode] || 'Explore mode.';
+    return { mode: m.mode, note };
   },
 
   // The session's work is done: release (or close) its tabs and end its lane.
@@ -1767,7 +1901,7 @@ const commands = {
       }
       await waitForLoad(tab.id);
       const now = (await chrome.tabs.get(tab.id)).url;
-      if (!siteCheck(now).allowed) throw new SiteBlocked(`opened tab ${tab.id}, but it was redirected: ${siteRefusal(now, siteCheck(now).reason)}`);
+      if (!siteCheckFor(tab.id, now).allowed) throw new SiteBlocked(`opened tab ${tab.id}, but it was redirected: ${siteRefusal(now, siteCheckFor(tab.id, now).reason)}`);
       await waitIdle(tab.id, { timeoutMs: 8000 });
     }
     return { ...(await pageReport(tab.id, before)), cdp: hasCdp ? 'attached' : `unavailable: ${dbgRec(tab.id).cdpUnavailable}` };
@@ -2499,6 +2633,53 @@ const commands = {
     return { handled: true, dialog: was, accepted: p.accept !== false, ...(await pageReport(tab.id, null)) };
   },
 
+  // Guided mode (works in every mode): show the user where to act, with an
+  // arrow, what to do and why, and text to copy or paste into the field.
+  //   action: show (default) | wait | clear
+  //   show: target (ref / text / selector / jsPath ...), title, reason, text,
+  //         submit (Paste & search presses Enter; default true), step, also
+  //         ([{target..., note}] more marks, same frame), dim, waitMs
+  async highlight(p) {
+    const tab = await tabFor(p);
+    const action = p.action || 'show';
+    if (action === 'clear') return { cleared: await clearGuide(tab.id), tabId: tab.id };
+    if (action === 'wait') return { tabId: tab.id, ...(await waitGuide(tab.id, p.waitMs ?? 60_000)) };
+    if (action !== 'show') throw new Error('action must be show, wait or clear');
+    const title = String(p.title || '').trim();
+    if (!title) throw new Error('title is required: what the user should do, in a few words, e.g. "Click Setup"');
+    const loc = await locate(tab.id, p);
+    const also = [];
+    const skipped = [];
+    for (const a of (Array.isArray(p.also) ? p.also : []).slice(0, 6)) {
+      const l = await locate(tab.id, { ...a, timeoutMs: a.timeoutMs ?? 1500 }).catch(() => null);
+      if (l && l.frameId === loc.frameId) also.push({ ref: l.params.ref, note: String(a.note || '').slice(0, 80) });
+      else skipped.push(`${describeTarget(a)}: ${l ? 'in another frame' : 'not found'}`);
+    }
+    await clearGuide(tab.id);
+    const id = crypto.randomUUID();
+    const rec = { id, frameId: loc.frameId, url: tab.url, at: Date.now(), events: [], paste: p.paste != null ? String(p.paste).slice(0, 500) : '', submit: p.submit !== false };
+    guides.set(tab.id, rec);
+    // how the page finds the element again after Lightning re-renders it
+    const spec = { selector: p.selector, text: p.text, exact: p.exact, role: p.role, scope: p.scope, within: p.within, index: p.index, jsSteps: p.jsPath ? GuidedMode.parseJsPath(p.jsPath) : undefined };
+    const shown = await callFrame(tab.id, loc.frameId, 'guideShow', {
+      ...loc.params, spec, id, title: title.slice(0, 120), reason: String(p.reason || '').slice(0, 400),
+      text: p.paste != null ? String(p.paste).slice(0, 500) : '', submit: p.submit !== false,
+      step: p.step != null ? String(p.step).slice(0, 12) : '', also, dim: p.dim !== false,
+    }).catch((e) => { guides.delete(tab.id); throw e; });
+    const now = await chrome.tabs.get(tab.id).catch(() => tab);
+    rec.url = now.url;
+    saveGuides();
+    if (!now.active) await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+    const out = {
+      shown: describeEl(loc.el), tabId: tab.id, ...(loc.frameId ? { frame: loc.frameId } : {}),
+      ...(ambiguity(loc.el, p) ? { ambiguous: ambiguity(loc.el, p) } : {}),
+      ...(p.paste != null ? { paste: shown.paste ? `Copy and ${p.submit !== false ? 'Paste & search' : 'Paste'} offered` : 'Copy offered (the element takes no typing)' } : {}),
+      ...(skipped.length ? { notMarked: skipped } : {}),
+    };
+    if (p.waitMs) return { ...out, ...(await waitGuide(tab.id, p.waitMs)) };
+    return { ...out, next: 'browser_highlight action=wait (waitMs) tells you what the user did' };
+  },
+
   async upload(p) {
     const tab = await tabFor(p);
     const loc = await locate(tab.id, p);
@@ -2528,7 +2709,7 @@ const LEAVE_OK = new Set(['close', 'navigate', 'dialog']);
 const PASSIVE = new Set(['console', 'network', 'netMark', 'serverMessages']);
 // Default watchdog budgets, a few seconds under the MCP tool timeouts, used
 // when the hub does not send __budgetMs.
-const BUDGET = { fill: 175_000, getText: 175_000, snapshot: 175_000, navigate: 85_000, evaluate: 125_000, upload: 115_000, path: 175_000, screenshot: 55_000 };
+const BUDGET = { highlight: 60_000, fill: 175_000, getText: 175_000, snapshot: 175_000, navigate: 85_000, evaluate: 125_000, upload: 115_000, path: 175_000, screenshot: 55_000 };
 const sec = (ms) => `${(ms / 1000).toFixed(1)}s`;
 
 async function probeTab(tabId) {
@@ -2559,9 +2740,20 @@ async function handle(method, params, reqId) {
   if (!fn) throw new Error(`unknown command "${method}"`);
   if (NO_TAB.has(method) || PASSIVE.has(method)) return fn(params);
   // also validates ownership / pause / site lists
+  // guided mode: nothing that acts on the page runs (checked before anything else)
+  // (close: once the tab is known, below)
+  const lane0 = laneOf(params);
+  if (isGuided(lane0) && method !== 'close') {
+    const refusal = GuidedMode.guidedGate(method, params, lane0);
+    if (refusal) throw new GuidedOnly(refusal);
+  }
   const tab0 = await tabFor(params, { anySite: LEAVE_OK.has(method) });
   const tabId = tab0.id;
-  const onSite = siteCheck(tab0.url || tab0.pendingUrl).allowed;
+  if (isGuided(lane0) && method === 'close') {
+    const refusal = GuidedMode.guidedGate(method, params, lane0, { openedByClaude: S.controlled[tabId] === 'claude' });
+    if (refusal) throw new GuidedOnly(refusal);
+  }
+  const onSite = siteCheckFor(tabId, tab0.url || tab0.pendingUrl).allowed;
   params.__tabUrl = tab0.url || tab0.pendingUrl; // for the production / approval checks
   // commands that always change data or the page (click, type and dialog
   // decide inside, once they know the target)
@@ -2580,7 +2772,9 @@ async function handle(method, params, reqId) {
   // any page call: page calls freeze while one is open.
   if (onSite && method !== 'dialog' && !dbg.get(tabId)?.attached) await withTimeoutFn(attach(tabId), 8000, () => 'attach timed out').catch(() => {});
   const d = dbg.get(tabId);
-  if (d?.stalled && !d.dialog && !DIALOG_OK.has(method)) {
+  // waiting for the user's answer goes on while the page shows a dialog (theirs to answer)
+  const dialogOk = DIALOG_OK.has(method) || (method === 'highlight' && params.action === 'wait');
+  if (d?.stalled && !d.dialog && !dialogOk) {
     // The debugger answers but the page does not: confirm with a probe.
     if (await probeTab(tabId)) d.stalled = null;
     else {
@@ -2589,7 +2783,9 @@ async function handle(method, params, reqId) {
     }
   }
   const nav = method === 'navigate';
-  if (d?.dialog && !DIALOG_OK.has(method) && !(nav && d.dialog.type === 'beforeunload' && /^(accept|dismiss)$/.test(params.onBeforeUnload || ''))) {
+  // a highlight is in the way of a command that acts (explore / plan mode)
+  if (guides.has(tabId) && PlanMode.acts(method, params)) await clearGuide(tabId);
+  if (d?.dialog && !dialogOk && !(nav && d.dialog.type === 'beforeunload' && /^(accept|dismiss)$/.test(params.onBeforeUnload || ''))) {
     throw blockedError(tabId, null);
   }
   // A newer command for the same tab supersedes an older one still running
@@ -2603,7 +2799,7 @@ async function handle(method, params, reqId) {
   const watchdog = new Promise((_, reject) => {
     watch = setInterval(() => {
       const dl = dbg.get(tabId)?.dialog;
-      if (dl && !DIALOG_OK.has(method) && !(nav && dl.type === 'beforeunload')) {
+      if (dl && !dialogOk && !(nav && dl.type === 'beforeunload')) {
         run.cancelled = 'tab blocked by a dialog';
         reject(blockedError(tabId, run));
       } else if (run.cancelled && /hub/.test(run.cancelled)) {
@@ -2620,7 +2816,7 @@ async function handle(method, params, reqId) {
     // nothing that was read from it.
     if (method !== 'close') {
       const now = await chrome.tabs.get(tabId).catch(() => null);
-      const c = now ? siteCheck(now.url) : { allowed: true };
+      const c = now ? siteCheckFor(tabId, now.url) : { allowed: true };
       if (!c.allowed && method === 'dialog') {
         // say whether the dialog was answered, but nothing read from the page
         const { handled, dialog, accepted, note } = result || {};
@@ -2632,7 +2828,7 @@ async function handle(method, params, reqId) {
     }
     return result;
   } catch (e) {
-    if (e instanceof TabBlocked || e instanceof Cancelled || e instanceof SiteBlocked || e instanceof BriefRequired || e instanceof ApprovalNeeded || e instanceof PlanModeOnly) throw e;
+    if (e instanceof TabBlocked || e instanceof Cancelled || e instanceof SiteBlocked || e instanceof BriefRequired || e instanceof ApprovalNeeded || e instanceof PlanModeOnly || e instanceof GuidedOnly) throw e;
     if (e.watchdog || /did not answer|timed out after/.test(e.message)) {
       run.cancelled = run.cancelled || 'page stopped answering';
       const where = `${method} stopped while ${run.step} (step running for ${sec(Date.now() - run.stepAt)}, ${sec(Date.now() - run.started)} in total)`;
@@ -2647,7 +2843,7 @@ async function handle(method, params, reqId) {
     // still has to be answered to leave).
     if (!runs.has(tabId) && dbg.get(tabId)?.attached && !dbg.get(tabId)?.dialog) {
       const now = await chrome.tabs.get(tabId).catch(() => null);
-      if (now && !siteCheck(now.url).allowed) await detach(tabId).catch(() => {});
+      if (now && !siteCheckFor(tabId, now.url).allowed) await detach(tabId).catch(() => {});
     }
   }
 }
@@ -2660,6 +2856,11 @@ function cancelRequest(reqId) {
 // popup messages
 // ---------------------------------------------------------------------------
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+  // from a page (content.js): the user's answer to a highlight
+  if (!String(_sender.url || '').startsWith(chrome.runtime.getURL(''))) {
+    if (msg?.cmd === 'guideEvent') { ready.then(() => onGuideEvent(msg, _sender)).then(reply, () => reply({ ok: false })); return true; }
+    return false; // pages send nothing else
+  }
   (async () => {
     await ready;
     switch (msg.cmd) {
@@ -2744,14 +2945,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         // the user switches a session between explore and plan mode
         const lane = S.lanes[String(msg.id)];
         if (!lane) return { ok: false, error: 'session not found' };
-        const m = PlanMode.makeMode(msg.mode, 'user', msg.mode === 'plan' ? 'turned on in the extension' : '');
+        const m = PlanMode.makeMode(msg.mode, 'user', msg.mode !== 'explore' ? 'turned on in the extension' : '');
         if (m.error) return { ok: false, error: m.error };
         lane.mode = m;
+        // leaving guided mode: take the guide marks off the session's pages
+        if (m.mode !== 'guided') for (const t of ownTabs(lane.id)) clearGuide(t).catch(() => {});
         await saveSession();
         return { ok: true };
       }
       case 'setDefaultMode':
-        S.defaultMode = msg.mode === 'plan' ? 'plan' : 'explore';
+        S.defaultMode = ['plan', 'guided'].includes(msg.mode) ? msg.mode : 'explore';
         await chrome.storage.local.set({ defaultMode: S.defaultMode });
         return { ok: true };
       case 'openDashboard': {
@@ -2785,7 +2988,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         compileSites();
         for (const id of Object.keys(S.controlled).map(Number)) {
           const t = await chrome.tabs.get(id).catch(() => null);
-          if (t && !siteCheck(t.url).allowed && dbg.get(id)?.attached) await detach(id).catch(() => {});
+          if (t && !siteCheckFor(id, t.url).allowed && dbg.get(id)?.attached) await detach(id).catch(() => {});
         }
         return { ok: true, allowList: S.allowList, blockList: S.blockList };
       }

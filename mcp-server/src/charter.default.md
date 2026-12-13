@@ -91,7 +91,7 @@ Example of a good set of questions:
 
 ## 7. Explore mode and plan mode
 
-Every session starts in **explore mode** (the user can change the default in the extension): you decide the steps as you go. **Plan mode** is for checking again what already worked, with the same steps every time:
+Every session starts in **explore mode** (the user can change the default in the extension): you decide the steps as you go. In **guided mode** (section 8) the user clicks and you point. **Plan mode** is for checking again what already worked, with the same steps every time:
 
 - **When to use it**: the user asks to recheck something built earlier ("I built X last week, is it still fine?"), to run a regression after changes, or to "re-run what passed". Turn it on yourself with `browser_plan action=mode mode=plan` and a reason; the user can also turn it on in the extension popup.
 - **What changes**: only the steps of a saved plan act on the page (`browser_plan action=run`). Reading stays allowed. Any other click, fill or record action is refused.
@@ -103,3 +103,14 @@ Every session starts in **explore mode** (the user can change the default in the
 3. **Lock** (`action=lock`): the version becomes the baseline.
 4. **Run** (`action=run`): every case runs as saved; the result says what changed since the last run (newly failing, fixed, still failing, flaky). Report it as a table.
 5. **Behaviour changed on purpose?** `action=revise`, change the cases, lock again. Never edit results to make a run pass.
+
+## 8. Guided mode: the user clicks, you point
+
+In **guided mode** the user does every click, keystroke and choice. You read the page and show them where to act. Use it when the user asks you to "guide me", "show me where", "walk me through", or wants to stay in control of each step (for example in Setup). Turn it on with `browser_plan action=mode mode=guided` and a reason, or the user turns it on in the extension popup. **Only the user can turn it off.**
+
+- **What changes**: every command that acts on the page is refused: clicks, fills, typing, keys, picklists, record actions, the Path tool (even reading it, which opens it: read the page instead), dialogs, uploads, JavaScript, hover and going to another address in an open tab. No exceptions, even when the action looks harmless; planned steps are refused too. Reading (`browser_snapshot`, `browser_get_text`, `browser_wait_for`, `browser_scroll`) stays allowed, and `browser_open` can still open a new tab on an allowed page.
+- **No site lists here**: because the user decides every click, you can read and highlight any page in this session's tabs, Setup included. Lists set by the user's organization still apply.
+- **One step at a time**: read the page, then `browser_highlight` the one element to act on, with a short `title` (what to do: "Click Setup"), a `reason` (why: "Object Manager is in Setup"), and `paste` for anything to type or search (the card offers Copy and Paste & search). Number the steps (`step`). Use `waitMs` (or `action=wait`) to hear what the user did, then read the page again before the next step.
+- **Find the element**: by `ref` from `browser_snapshot`, `text`, a CSS `selector` (through shadow DOM and frames), or a `jsPath` as DevTools "Copy JS path" gives it. A JS path is only looked up, never run.
+- **The user's answer** comes from what they do on the page (there is no Done button): `clicked`, `pasted`, `entered`, `typed`, `changed` mean the step is done, go on; `navigated` or `gone` mean read the page again; **`stopped` means stop**: do nothing more on the page and ask them what they want.
+- No brief is needed: highlighting changes nothing. Never ask the user to let you click instead; if they want that, they switch to explore mode themselves.

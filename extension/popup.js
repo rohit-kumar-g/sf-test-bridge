@@ -1,6 +1,12 @@
 const $ = (id) => document.getElementById(id);
+const MODE_NAMES = { explore: 'Explore', plan: 'Plan', guided: 'Guided' };
+const MODE_TIPS = {
+  explore: 'Explore: Claude decides the steps.',
+  plan: 'Plan: Claude runs only saved test plans.',
+  guided: 'Guided: you do every click. Claude shows you where and why. Only you can turn it off.',
+};
 // Every action shows its outcome, so a click that did not take effect is visible.
-const OK_TEXT = { approval: (m) => (m.approve ? 'Approved.' : 'Denied.'), setOrgType: (m) => `Org type: ${m.type || 'detected from the address'}.`, prodWrites: (m) => (m.minutes ? `Writes allowed for ${m.minutes} min.` : 'Writes in production stopped.'), orgConsent: (m) => (m.allow ? 'Allowed.' : 'Revoked.'), setLaneMode: (m) => (m.mode === 'plan' ? 'Plan mode on.' : 'Explore mode on.'), setDefaultMode: (m) => (m.mode === 'plan' ? 'New sessions start in plan mode.' : 'New sessions start in explore mode.'), openDashboard: () => 'Dashboard opened.' };
+const OK_TEXT = { approval: (m) => (m.approve ? 'Approved.' : 'Denied.'), setOrgType: (m) => `Org type: ${m.type || 'detected from the address'}.`, prodWrites: (m) => (m.minutes ? `Writes allowed for ${m.minutes} min.` : 'Writes in production stopped.'), orgConsent: (m) => (m.allow ? 'Allowed.' : 'Revoked.'), setLaneMode: (m) => `${MODE_NAMES[m.mode] || 'Explore'} mode on.`, setDefaultMode: (m) => `New sessions start in ${(MODE_NAMES[m.mode] || 'Explore').toLowerCase()} mode.`, openDashboard: () => 'Dashboard opened.' };
 const bg = async (msg) => {
   let r;
   try { r = await chrome.runtime.sendMessage(msg); } catch (e) { r = { error: e.message }; }
@@ -132,14 +138,15 @@ async function render() {
     const mode = !l.agent ? '' : l.brief ? (l.brief.data === 'write' ? ' · may write' : ' · read-only') : ' · no brief (read-only)';
     info.textContent = `${l.tabs} tab${l.tabs === 1 ? '' : 's'} · ${l.busy ? 'working' : l.idleMin ? `idle ${l.idleMin} min` : 'active'}${mode}`;
     if (l.brief) info.title = `Brief: ${l.brief.target}\nOrg: ${l.brief.org}`;
-    // explore / plan mode: a pill that switches it
-    const planOn = l.mode?.mode === 'plan';
-    const modeBtn = document.createElement('button');
-    modeBtn.className = `pill${planOn ? ' plan' : ''}`;
-    modeBtn.textContent = planOn ? 'Plan mode' : 'Explore';
-    modeBtn.title = `${planOn ? `Plan mode: Claude runs only saved test plans. Turned on by ${l.mode.by === 'agent' ? 'Claude' : 'you'}${l.mode.reason ? ` (${l.mode.reason})` : ''}.` : 'Explore mode: Claude decides the steps.'}\nClick to switch.`;
-    modeBtn.hidden = !l.agent;
-    modeBtn.onclick = async () => { await bg({ cmd: 'setLaneMode', id: l.id, mode: planOn ? 'explore' : 'plan' }); render(); };
+    // explore / plan / guided mode: a small picker
+    const cur = MODE_NAMES[l.mode?.mode] ? l.mode.mode : 'explore';
+    const modeBtn = document.createElement('select');
+    modeBtn.className = `pill${cur !== 'explore' ? ` ${cur}` : ''}`;
+    modeBtn.setAttribute('aria-label', `Mode of ${l.label}`);
+    for (const [v, name] of Object.entries(MODE_NAMES)) modeBtn.append(new Option(name, v, false, v === cur));
+    modeBtn.title = `${MODE_TIPS[cur]}${cur !== 'explore' ? ` Turned on by ${l.mode.by === 'agent' ? 'Claude' : 'you'}${l.mode.reason ? ` (${l.mode.reason})` : ''}.` : ''}`;
+    modeBtn.hidden = !l.agent && cur === 'explore'; // a person's session (CLI) only shows it when it is not in explore mode
+    modeBtn.onchange = async () => { await bg({ cmd: 'setLaneMode', id: l.id, mode: modeBtn.value }); render(); };
     const end = document.createElement('button');
     end.className = 'small';
     end.textContent = 'End';

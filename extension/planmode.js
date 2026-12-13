@@ -1,10 +1,11 @@
 // Plan mode: a session (lane) in plan mode may act on the page only through
 // the steps of a saved plan (the MCP server's plan runner marks those commands
 // with __plan). Reading and navigating stay allowed. Explore mode (the
-// default) is unchanged. Loaded by background.js (importScripts) and by the
+// default) is unchanged. Guided mode (the user clicks, Claude points) has its
+// own gate in guided.js. Loaded by background.js (importScripts) and by the
 // node tests (require).
 (function (root) {
-  const MODES = ['explore', 'plan'];
+  const MODES = ['explore', 'plan', 'guided'];
   const NAV_KEYS = /^(Tab|Shift\+Tab|Escape|Esc|Arrow(Up|Down|Left|Right)|PageUp|PageDown|Home|End)$/i;
 
   // Does this command act on the page (as opposed to reading it)?

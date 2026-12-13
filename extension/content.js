@@ -6,6 +6,8 @@
 // trusted CDP input events.
 (() => {
   if (globalThis.__cbb) return;
+  // a highlight left by an earlier load of the extension: its buttons no longer work
+  document.getElementById('__cbb_guide')?.remove();
 
   const NAME_MAX = 80;
   const VALUE_MAX = 60;
@@ -68,7 +70,7 @@
     while (stack.length) {
       const [node, depth] = stack.pop();
       if (node.nodeType === 1) {
-        if (SKIP_TAGS.has(node.localName)) continue;
+        if (SKIP_TAGS.has(node.localName) || node.hasAttribute('data-cbb-overlay')) continue;
         const res = visit(node, depth);
         if (res === 'stop') return;
         if (res === 'skip') continue;
@@ -461,9 +463,15 @@
   // Resolve a target. `within` narrows to a labelled container (related list
   // card, section, tab bar, fieldset...); `index` (1-based) picks among
   // several equally good matches.
-  function resolve({ ref, selector, text, exact, role: roles, scope, within, index }) {
+  function resolve({ ref, selector, text, exact, role: roles, scope, within, index, jsSteps }) {
     lastMatch = { count: 0 };
     if (ref != null) return elForRef(ref);
+    // a JS path, parsed by the worker (guided.js): element lookups only, never run as code
+    if (jsSteps) {
+      const el = globalThis.GuidedMode ? globalThis.GuidedMode.runJsPath(jsSteps, document, shadowOf) : null;
+      if (el) lastMatch = { count: 1, index: 1 };
+      return el;
+    }
     let roots = scopeRoots(scope);
     if (within) {
       const containers = roots.flatMap((r) => findContainers(within, r));
@@ -1384,6 +1392,7 @@
     }
     const host = document.createElement('div');
     host.id = MARKUP_ID;
+    host.setAttribute('data-cbb-overlay', '');
     host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     const root = host.attachShadow({ mode: 'open' });
     const st = String(status).toLowerCase();
@@ -1434,6 +1443,335 @@
     return { x: r.left + off.x, y: r.top + off.y, width: r.width, height: r.height, name: accName(el) || el.localName };
   }
 
+  // ---------- guided mode: highlight, arrow and step card ----------
+  // Drawn on top of the page in a closed shadow root: click-through except
+  // for the card, and the page's styles can't reach it. Claude's words go in
+  // as text only (never as HTML). The card's buttons act only on real clicks
+  // of the user (isTrusted); clicks the page itself makes are ignored.
+  const GUIDE_ID = '__cbb_guide';
+  const ACCENT = '#d97757';
+  let guide = null;
+
+  const GUIDE_CSS = `
+    *{box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+    .ring{position:fixed;border-radius:10px;border:3px solid ${ACCENT};pointer-events:none;
+      box-shadow:0 0 0 4px rgba(217,119,87,.28),0 0 0 200vmax rgba(15,23,42,.30);transition:opacity .2s}
+    .ring.nodim{box-shadow:0 0 0 4px rgba(217,119,87,.28),0 6px 24px rgba(217,119,87,.35)}
+    .ring::after{content:"";position:absolute;inset:-3px;border-radius:12px;border:3px solid ${ACCENT};animation:pulse 1.6s ease-out infinite}
+    @keyframes pulse{0%{opacity:.85;transform:scale(1)}100%{opacity:0;transform:scale(1.14)}}
+    .mark{position:fixed;border:2px dashed #2563eb;border-radius:8px;background:rgba(37,99,235,.07);pointer-events:none}
+    .mark span{position:absolute;left:-2px;top:-21px;max-width:260px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
+      background:#2563eb;color:#fff;font-size:11px;font-weight:600;line-height:19px;padding:0 7px;border-radius:5px 5px 0 0}
+    svg{position:fixed;left:0;top:0;overflow:visible;pointer-events:none}
+    .arrow{fill:none;stroke:${ACCENT};stroke-width:3;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.3))}
+    .card{position:fixed;width:330px;max-width:calc(100vw - 24px);pointer-events:auto;background:#fff;color:#1f2937;
+      border-radius:14px;padding:12px 14px 12px;font-size:13px;line-height:1.45;border-top:4px solid ${ACCENT};
+      box-shadow:0 14px 36px rgba(15,23,42,.30),0 0 0 1px rgba(15,23,42,.08);animation:pop .18s ease-out}
+    @keyframes pop{from{opacity:0;transform:translateY(4px) scale(.98)}to{opacity:1;transform:none}}
+    .top{display:flex;align-items:center;gap:8px;margin:0 0 6px;cursor:move;user-select:none}
+    .chip{background:${ACCENT};color:#fff;font-weight:700;font-size:11px;line-height:18px;border-radius:999px;padding:0 8px}
+    .who{flex:1;color:#6b7280;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+    .title{font-size:15px;font-weight:700;line-height:1.35;color:#111827;margin:0 0 4px}
+    .why{color:#4b5563;margin:0 0 10px}
+    .why b{color:#374151}
+    .text{background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px;padding:6px 9px;margin:0 0 8px;
+      font:13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;color:#111827;word-break:break-word;user-select:all}
+    .row{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:8px}
+    .row.foot{border-top:1px solid #f1f5f9;padding-top:10px;margin-top:10px}
+    .note{margin-right:auto;font-size:12px;color:#16a34a}
+    .note.bad{color:#b91c1c}
+    button{font:600 12.5px/1 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;border-radius:8px;padding:7px 12px;
+      cursor:pointer;border:1px solid #d1d5db;background:#fff;color:#1f2937}
+    button:hover{background:#f3f4f6}
+    button:disabled{opacity:.6;cursor:default}
+    button.primary{background:${ACCENT};border-color:${ACCENT};color:#fff}
+    button.primary:hover{background:#c4664a}
+    button.quiet{border-color:transparent;color:#6b7280;margin-right:auto;padding-left:4px}
+    button:focus-visible{outline:2px solid #2563eb;outline-offset:2px}
+    @media (prefers-reduced-motion:reduce){.ring::after,.card{animation:none}}`;
+
+  function guideClear() {
+    if (!guide) return { cleared: false };
+    const g = guide;
+    guide = null;
+    cancelAnimationFrame(g.raf);
+    clearInterval(g.timer);
+    for (const [type, fn] of g.listeners) window.removeEventListener(type, fn, true);
+    g.host.remove();
+    return { cleared: true };
+  }
+  // Tell the worker what the user did. Every answer but "copied" ends the step.
+  function guideSend(type) {
+    const g = guide;
+    if (!g || g.ended) return Promise.resolve({ ok: false });
+    if (type !== 'copied' && type !== 'paste') g.ended = true;
+    try { return chrome.runtime.sendMessage({ cmd: 'guideEvent', id: g.id, type }).catch(() => ({ ok: false })); } catch { return Promise.resolve({ ok: false }); }
+  }
+  // The field "Paste & search" types into: the element, or one inside it.
+  function pasteField(el) {
+    const ok = (x) => x && visible(x) && !x.disabled && !x.readOnly
+      && ((x.localName === 'input' && /^(text|search|email|url|tel|number)$/.test(x.type)) || x.localName === 'textarea' || x.isContentEditable);
+    if (ok(el)) return el;
+    return deepQueryAll('input, textarea, [contenteditable=true], [contenteditable=""]', { body: el }).find(ok) || null;
+  }
+  // Fallback when the worker can't type with the debugger: through the page.
+  function guidePasteDom() {
+    const g = guide;
+    const input = g && pasteField(g.el);
+    if (!input) throw new Error('no field to paste into');
+    domType(input, g.text);
+    if (g.submit) {
+      const opts = { key: 'Enter', code: 'Enter', bubbles: true, composed: true, cancelable: true };
+      const go = input.dispatchEvent(new KeyboardEvent('keydown', opts));
+      input.dispatchEvent(new KeyboardEvent('keyup', opts));
+      if (go && input.form) input.form.requestSubmit?.();
+    }
+    return { pasted: true };
+  }
+
+  function guideShow(p) {
+    guideClear();
+    const el = need(resolve(p), p);
+    const host = document.createElement('div');
+    host.id = GUIDE_ID;
+    host.setAttribute('data-cbb-overlay', '');
+    host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+    const root = host.attachShadow({ mode: 'closed' });
+    const mk = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    };
+    const style = mk('style');
+    style.textContent = GUIDE_CSS;
+    const ring = mk('div', `ring${p.dim === false ? ' nodim' : ''}`);
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    const curve = document.createElementNS(svgNS, 'path');
+    const head = document.createElementNS(svgNS, 'path');
+    curve.setAttribute('class', 'arrow');
+    head.setAttribute('class', 'arrow');
+    svg.append(curve, head);
+    const marks = (p.also || []).map((a) => {
+      const m = mk('div', 'mark');
+      if (a.note) m.append(mk('span', '', a.note));
+      return { m, el: elForRef(a.ref) };
+    }).filter((x) => x.el);
+
+    // the card
+    const card = mk('div', 'card');
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', `Claude: ${p.title}`);
+    const top = mk('div', 'top');
+    if (p.step) top.append(mk('span', 'chip', /^\d+$/.test(p.step) ? `Step ${p.step}` : p.step));
+    top.append(mk('span', 'who', 'Claude suggests'));
+    card.append(top, mk('div', 'title', p.title));
+    if (p.reason) {
+      const why = mk('div', 'why');
+      why.append(mk('b', '', 'Why: '), document.createTextNode(p.reason));
+      card.append(why);
+    }
+    const note = mk('span', 'note');
+    const say = (t, bad) => { note.textContent = t; note.className = `note${bad ? ' bad' : ''}`; };
+    const finish = (ms = 500) => setTimeout(() => { if (guide && guide.id === p.id) guideClear(); }, ms);
+    // a field the user types into: the step ends on what they enter, not on a click into it
+    const typeable = pasteField(el);
+    const field = p.text ? typeable : null;
+    if (p.text) {
+      card.append(mk('div', 'text', p.text));
+      const row = mk('div', 'row');
+      row.append(note);
+      const copy = mk('button', '', 'Copy');
+      copy.onclick = async (e) => {
+        if (!e.isTrusted) return;
+        let ok = false;
+        try { await navigator.clipboard.writeText(p.text); ok = true; } catch {
+          const ta = mk('textarea');
+          ta.value = p.text;
+          ta.style.cssText = 'position:fixed;opacity:0;';
+          root.append(ta);
+          ta.select();
+          try { ok = document.execCommand('copy'); } catch { /* not allowed */ }
+          ta.remove();
+        }
+        say(ok ? 'Copied' : 'Copy blocked: select the text', !ok);
+        if (ok) guideSend('copied');
+      };
+      row.append(copy);
+      if (field) {
+        const paste = mk('button', 'primary', p.submit ? 'Paste & search' : 'Paste');
+        paste.onclick = async (e) => {
+          if (!e.isTrusted || !guide || guide.id !== p.id) return;
+          const input = pasteField(guide.el);
+          if (!input) return say('The field is gone', true);
+          paste.disabled = true;
+          input.focus();
+          selectForClear(input);
+          guide.pasting = true; // the keys the worker types now are not the user's own step
+          const r = await guideSend('paste');
+          if (guide) guide.pasting = false;
+          if (r?.ok) { say(p.submit ? 'Searched' : 'Pasted'); if (guide) guide.ended = true; finish(700); } else { say(r?.error || 'Could not paste. Use Copy.', true); paste.disabled = false; }
+        };
+        row.append(paste);
+      }
+      card.append(row);
+    }
+    // No "Done" button: the page itself says when the step is done (listeners below).
+    const foot = mk('div', 'row foot');
+    const stop = mk('button', '', 'Stop');
+    stop.title = 'Stop the guidance';
+    stop.onclick = (e) => { if (!e.isTrusted) return; guideSend('stopped'); finish(0); };
+    if (!p.text) foot.append(note);
+    foot.append(stop);
+    card.append(foot);
+    root.append(style, ring, svg, ...marks.map((x) => x.m), card);
+    document.documentElement.appendChild(host);
+
+    guide = {
+      id: p.id, el, spec: p.spec || null, host, text: p.text, submit: p.submit, ended: false,
+      side: null, drag: null, lostSince: 0, listeners: [], raf: 0, timer: 0,
+    };
+    const g = guide;
+
+    // dragging the card by its top line
+    top.addEventListener('pointerdown', (e) => {
+      if (!e.isTrusted) return;
+      const r = card.getBoundingClientRect();
+      g.drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, x: r.left, y: r.top, moving: true };
+      top.setPointerCapture(e.pointerId);
+    });
+    top.addEventListener('pointermove', (e) => { if (g.drag?.moving) { g.drag.x = e.clientX - g.drag.dx; g.drag.y = e.clientY - g.drag.dy; } });
+    top.addEventListener('pointerup', () => { if (g.drag) g.drag.moving = false; });
+
+    // When is the step done? Only the user's own (trusted) events count:
+    //   clicked  - a click on the element, or Enter / Space on it (not for a field to type into)
+    //   entered  - Enter in the element
+    //   typed    - the field now holds the text from the card, typed by the user
+    //   changed  - the element's value changed (picklist, checkbox, a field without text on the card)
+    // (pasted, navigated and gone come from Paste & search, the worker and the timer below)
+    const inside = (x, y) => { const r = g.el.getBoundingClientRect(); return x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4; };
+    const mine = (e) => e.isTrusted && guide === g && !g.ended && !g.pasting && !e.composedPath().includes(host);
+    const inEl = (e) => e.composedPath().includes(g.el) || (() => { const a = deepActiveElement(); return !!a && composedContains(g.el, a); })();
+    const end = (type) => { guideSend(type); ring.style.opacity = '0'; finish(250); };
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const onDown = (e) => {
+      if (!mine(e) || typeable) return;
+      if (e.composedPath().includes(g.el) || inside(e.clientX, e.clientY)) end('clicked');
+    };
+    const onKey = (e) => {
+      if (!mine(e) || !inEl(e)) return;
+      if (e.key === 'Enter') end('entered');
+      else if (e.key === ' ' && !typeable) end('clicked');
+    };
+    const onInput = (e) => {
+      if (!mine(e) || !p.text || !inEl(e)) return;
+      const f = pasteField(g.el);
+      const v = f ? (f.isContentEditable ? f.innerText : f.value) : '';
+      if (norm(v) === norm(p.text)) end('typed');
+    };
+    const onChange = (e) => {
+      if (!mine(e) || !inEl(e)) return;
+      if (!p.text || !typeable) end('changed');
+    };
+    for (const [t, fn] of [['pointerdown', onDown], ['keydown', onKey], ['input', onInput], ['change', onChange]]) { window.addEventListener(t, fn, true); g.listeners.push([t, fn]); }
+
+    // keep the element in sight: Lightning re-renders, so find it again when it goes
+    if (!inView(el)) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+    g.timer = setInterval(() => {
+      if (guide !== g || g.ended) return;
+      if (g.el.isConnected && visible(g.el)) { g.lostSince = 0; return; }
+      const again = g.spec ? (() => { try { return resolve(g.spec); } catch { return null; } })() : null;
+      if (again && visible(again)) { g.el = again; g.lostSince = 0; return; }
+      g.lostSince = g.lostSince || Date.now();
+      if (Date.now() - g.lostSince > 2500) { guideSend('gone'); guideClear(); }
+    }, 400);
+    const frame = () => {
+      if (guide !== g) return;
+      layoutGuide(g, { ring, card, svg, curve, head, marks });
+      g.raf = requestAnimationFrame(frame);
+    };
+    frame();
+    return { shown: true, paste: !!field };
+  }
+  const inView = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+  };
+
+  // Place the ring on the element, the card beside it (below, right, left
+  // or above: the first side with room), and the arrow from card to ring.
+  function layoutGuide(g, { ring, card, svg, curve, head, marks }) {
+    const vw = innerWidth;
+    const vh = innerHeight;
+    const live = g.el.isConnected && visible(g.el);
+    const r = g.el.getBoundingClientRect();
+    const pad = 6;
+    const T = { l: r.left - pad, t: r.top - pad, w: r.width + pad * 2, h: r.height + pad * 2 };
+    ring.style.display = live ? '' : 'none';
+    Object.assign(ring.style, { left: `${T.l}px`, top: `${T.t}px`, width: `${T.w}px`, height: `${T.h}px` });
+    for (const x of marks) {
+      const q = x.el.getBoundingClientRect();
+      const show = x.el.isConnected && q.width > 0;
+      x.m.style.display = show ? '' : 'none';
+      Object.assign(x.m.style, { left: `${q.left - 4}px`, top: `${q.top - 4}px`, width: `${q.width + 8}px`, height: `${q.height + 8}px` });
+    }
+    const cw = card.offsetWidth;
+    const ch = card.offsetHeight;
+    const M = 12;
+    const GAP = 64;
+    const cx = T.l + T.w / 2;
+    const cy = T.t + T.h / 2;
+    const at = {
+      below: [cx - cw / 2, T.t + T.h + GAP],
+      right: [T.l + T.w + GAP, cy - ch / 2],
+      left: [T.l - GAP - cw, cy - ch / 2],
+      above: [cx - cw / 2, T.t - GAP - ch],
+    };
+    const fits = ([x, y]) => x >= M && y >= M && x + cw <= vw - M && y + ch <= vh - M;
+    const clampXY = ([x, y]) => [Math.min(Math.max(x, M), Math.max(M, vw - cw - M)), Math.min(Math.max(y, M), Math.max(M, vh - ch - M))];
+    let x;
+    let y;
+    if (g.drag) {
+      [x, y] = clampXY([g.drag.x, g.drag.y]);
+    } else {
+      if (!g.side || !fits(at[g.side])) g.side = ['below', 'right', 'left', 'above'].find((s) => fits(at[s])) || g.side || 'below';
+      [x, y] = clampXY(at[g.side]);
+    }
+    card.style.left = `${x}px`;
+    card.style.top = `${y}px`;
+    // arrow: from the card edge facing the element to the ring's edge
+    svg.setAttribute('width', vw);
+    svg.setAttribute('height', vh);
+    const C = { l: x, t: y, r: x + cw, b: y + ch, cx: x + cw / 2, cy: y + ch / 2 };
+    const tx = Math.min(Math.max(cx, 8), vw - 8);
+    const ty = Math.min(Math.max(cy, 8), vh - 8);
+    const dx = tx - C.cx;
+    const dy = ty - C.cy;
+    let sx;
+    let sy;
+    if (Math.abs(dy) * cw > Math.abs(dx) * ch) { sx = Math.min(Math.max(tx, C.l + 24), C.r - 24); sy = dy > 0 ? C.b : C.t; } else { sy = Math.min(Math.max(ty, C.t + 20), C.b - 20); sx = dx > 0 ? C.r : C.l; }
+    // end: the point of the ring nearest to the start, a few px outside it
+    let ex = Math.min(Math.max(sx, T.l), T.l + T.w);
+    let ey = Math.min(Math.max(sy, T.t), T.t + T.h);
+    if (ex === sx && ey === sy) { ex = tx; ey = ty; } // start inside the ring
+    const len = Math.hypot(ex - sx, ey - sy);
+    if (!live || len < 18 || (sx >= T.l && sx <= T.l + T.w && sy >= T.t && sy <= T.t + T.h)) { curve.setAttribute('d', ''); head.setAttribute('d', ''); return; }
+    const ux = (ex - sx) / len;
+    const uy = (ey - sy) / len;
+    ex -= ux * 6;
+    ey -= uy * 6;
+    const bend = Math.min(60, len * 0.25);
+    const qx = (sx + ex) / 2 - uy * bend;
+    const qy = (sy + ey) / 2 + ux * bend;
+    curve.setAttribute('d', `M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`);
+    const ang = Math.atan2(ey - qy, ex - qx);
+    const hl = 13;
+    const a1 = ang + Math.PI - 0.45;
+    const a2 = ang + Math.PI + 0.45;
+    head.setAttribute('d', `M${(ex + Math.cos(a1) * hl).toFixed(1)},${(ey + Math.sin(a1) * hl).toFixed(1)} L${ex.toFixed(1)},${ey.toFixed(1)} L${(ex + Math.cos(a2) * hl).toFixed(1)},${(ey + Math.sin(a2) * hl).toFixed(1)}`);
+  }
+
   // ---------- dispatcher ----------
   const need = (el, target) => {
     if (!el) throw new Error(`element not found: ${JSON.stringify(target)}. Take a new browser_snapshot; refs change when the page re-renders.`);
@@ -1443,6 +1781,9 @@
     ping: () => ({ ok: true, url: location.href, top: window === window.top, viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio } }),
     markup: (p) => markup(p),
     unmarkup: () => unmarkup(),
+    guideShow: (p) => guideShow(p),
+    guideClear: () => guideClear(),
+    guidePasteDom: () => guidePasteDom(),
     rect: (p) => rectOf(resolve(p)),
     snapshot: (p) => snapshot(p),
     find: (p) => { const el = resolve(p); return el ? { ...describe(el, p.prefix), matchCount: lastMatch.count, matchIndex: lastMatch.index } : null; },

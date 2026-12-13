@@ -19,10 +19,12 @@ import { savePlan, lockPlan, revisePlan, fromRun, listPlans, showPlan, runPlan, 
 import { ensureDashboard } from './dashboard.js';
 import path from 'node:path';
 
-// The session's mode (explore / plan), kept by the extension per session.
+// The session's mode (explore / plan / guided), kept by the extension per session.
 async function sessionMode() {
   try { return (await bridge.request('status', { __waitMs: 0 }, 8000)).mode || { mode: 'explore' }; } catch { return { mode: 'explore' }; }
 }
+const GUIDED_MODE_REFUSAL = 'This session is in guided mode: the user makes every click, keystroke and choice, so steps that act on the page are not run. Show the user where to act with browser_highlight, one step at a time. Only the user can turn guided mode off (extension popup).';
+const READ_STEPS = new Set(['wait_for', 'get_text']);
 const PLAN_MODE_REFUSAL = 'This session is in plan mode: only planned steps run (browser_plan action=run). Reading is allowed. To test something new, add it to a plan (browser_plan action=save), or switch to explore mode (browser_plan action=mode mode=explore).';
 const evidenceSpec = {
   description: 'Test evidence (annotated screenshots saved to disk; only the folder path is returned). Omit for the default (BROWSER_BRIDGE_EVIDENCE: steps), false for none, or {project, run, case, mode: "steps"|"failures"|"off", description}. The same run name collects several calls (one test case each) into one test run.',
@@ -114,6 +116,7 @@ const target = {
   ref: { type: 'string', description: 'Element ref from browser_snapshot, e.g. "e12" or "f3e12" (element in frame 3). Most reliable.' },
   text: { type: 'string', description: 'Visible text / accessible name / label of the element (e.g. a button label). Searches the topmost open modal first, then the page.' },
   selector: { type: 'string', description: 'CSS selector, matched through shadow DOM (LWC) and all frames.' },
+  jsPath: { type: 'string', description: 'A JS path as DevTools "Copy JS path" gives it, e.g. document.querySelector("one-app").shadowRoot.querySelector("#q"). Only element lookups (querySelector, querySelectorAll(..)[i], shadowRoot, getElementById, closest, children[i], parentElement ...); it is parsed, never run. Tried in every frame.' },
   exact: { type: 'boolean', description: 'With text: require an exact (case-insensitive) match.' },
   role: {
     type: 'array', items: { type: 'string' },
@@ -181,7 +184,7 @@ const TOOLS = [
         extension: st ? `${st.browser} ${st.version}${st.paused ? ' (PAUSED by the user)' : ''}` : 'not connected (ask the user to open the browser with the extension)',
         versions: versionCheck(st?.version),
         brief: st?.brief || 'none yet: needed before any write (browser_brief)',
-        mode: st?.mode ? `${st.mode.mode}${st.mode.mode === 'plan' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): only planned steps act on the page (browser_plan)` : ''}` : 'explore',
+        mode: st?.mode ? `${st.mode.mode}${st.mode.mode !== 'explore' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): ${st.mode.mode === 'plan' ? 'only planned steps act on the page (browser_plan)' : 'the user does every click; show them where with browser_highlight (instructions, section 8)'}` : ''}` : 'explore',
         yourTabs: st?.controlledTabs || [],
         otherSessions: (st?.sessions || []).filter((x) => !x.you).map((x) => x.session),
         siteLists: st ? `${(st.sites?.allow || []).filter((l) => l && !String(l).startsWith('#')).length || 'any site'} allowed, ${(st.sites?.block || []).filter((l) => l && !String(l).startsWith('#')).length} blocked (browser_status shows them)` : undefined,
@@ -344,6 +347,29 @@ const TOOLS = [
     run: async (a) => (await bridge.request('snapshot', a, 180_000)).text,
   },
   {
+    name: 'browser_highlight',
+    description: 'Show the user where to act, on the page itself: a highlight around the element, an arrow from a card with what to do (title) and why (reason), and optional text to type or search (paste) with Copy and Paste & search buttons the user clicks. The user decides: they do the step themselves (the page tells you when: no button to press) or press Stop. This is how guided mode works (the user does every click; you only read and point), and it works in every mode. Find the element by ref, text, selector or jsPath (also through frames and shadow DOM). waitMs waits for the user\'s answer: clicked | pasted | entered | typed | changed (the step is done: go on), navigated | gone (read the page again), stopped (stop and ask the user), waiting (no answer yet). action=wait waits again; action=clear removes the highlight.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['show', 'wait', 'clear'], description: 'default show' },
+        tabId, ...target,
+        title: { type: 'string', description: 'show: what the user should do, in a few words, e.g. "Click Setup" (required)' },
+        reason: { type: 'string', description: 'show: why this step, in one sentence, e.g. "Object Manager is in Setup."' },
+        paste: { type: 'string', description: 'show: text the user should type or search for. The card shows it with Copy, and Paste & search when the element (or a field inside it) takes typing.' },
+        submit: { type: 'boolean', description: 'show: Paste & search presses Enter after pasting (default true); false = Paste only.' },
+        step: { type: 'string', description: 'show: step number or label, e.g. "2" or "2/5"' },
+        also: {
+          type: 'array', description: 'show: up to 6 more elements to mark with a dashed box and a note (same frame), e.g. the value to check.',
+          items: { type: 'object', properties: { ref: { type: 'string' }, text: { type: 'string' }, selector: { type: 'string' }, jsPath: { type: 'string' }, within: { type: 'string' }, index: { type: 'integer' }, note: { type: 'string' } } },
+        },
+        dim: { type: 'boolean', description: 'show: dim the rest of the page (default true)' },
+        waitMs: { type: 'integer', description: 'Wait up to this long for the user\'s answer (show: default 0 = return at once; wait: default 60000; max 600000).' },
+      },
+    },
+    run: (a) => bridge.request('highlight', a, Math.min(Math.max(0, a.waitMs ?? (a.action === 'wait' ? 60_000 : 0)), 600_000) + 75_000),
+  },
+  {
     name: 'browser_click',
     description: 'Click an element by ref, text/label or selector, using a real (trusted) mouse click at its position, with a DOM click fallback. Text targets search the topmost open modal (LWC / Flow / quick action) first, then the page. Returns the page state afterwards: url, alerts/toasts, open modal, new console errors and failed requests.',
     inputSchema: {
@@ -443,7 +469,9 @@ const TOOLS = [
       required: ['steps'],
     },
     run: async (a) => {
-      if ((await sessionMode()).mode === 'plan') throw new Error(PLAN_MODE_REFUSAL);
+      const mode = (await sessionMode()).mode;
+      if (mode === 'plan') throw new Error(PLAN_MODE_REFUSAL);
+      if (mode === 'guided' && (a.steps || []).some((st) => !READ_STEPS.has(st?.action))) throw new Error(GUIDED_MODE_REFUSAL);
       const t0 = Date.now();
       const text = (await runSteps(
         (m, p, t) => (m === 'fill' ? fillChecked(p, t) : bridge.request(m, p, t)), a,
@@ -550,7 +578,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['mode', 'list', 'show', 'save', 'from_run', 'lock', 'revise', 'run', 'compare'] },
-        mode: { type: 'string', enum: ['plan', 'explore'], description: 'mode: switch this session (omit to read it)' },
+        mode: { type: 'string', enum: ['plan', 'explore', 'guided'], description: 'mode: switch this session (omit to read it). guided: the user does every click and you point (browser_highlight); only the user can turn it off.' },
         reason: { type: 'string', description: 'mode: why (shown to the user in the extension popup), e.g. "regression after the Discount rule change"' },
         project: { type: 'string', description: 'The org or app under test (default "default"); the same as the evidence project' },
         plan: { type: 'string', description: 'Plan id, e.g. "discount-rule"' },
@@ -585,9 +613,9 @@ const TOOLS = [
       const project = a.project || 'default';
       switch (a.action) {
         case 'mode': {
-          if (!a.mode) return { ...(await sessionMode()), note: 'explore = you decide the steps; plan = only planned steps act on the page' };
+          if (!a.mode) return { ...(await sessionMode()), note: 'explore = you decide the steps; plan = only planned steps act on the page; guided = the user clicks, you point (browser_highlight)' };
           const r = await bridge.request('setMode', { mode: a.mode, reason: a.reason || '' });
-          return { ...r, next: a.mode === 'plan' ? 'browser_plan action=list, then action=run plan=<id>' : 'explore as usual; save useful cases with browser_plan action=save' };
+          return { ...r, next: { plan: 'browser_plan action=list, then action=run plan=<id>', guided: 'read the page, then browser_highlight the first element to act on (title, reason, paste), with waitMs' }[a.mode] || 'explore as usual; save useful cases with browser_plan action=save' };
         }
         case 'list': {
           const l = listPlans({ project: a.project });
@@ -601,6 +629,7 @@ const TOOLS = [
         case 'compare': return compareRuns({ project, plan: a.plan, run: a.run, against: a.against }).text;
         case 'run': {
           if (!a.plan) throw new Error('plan is required: browser_plan action=list shows the plans');
+          if ((await sessionMode()).mode === 'guided') throw new Error(GUIDED_MODE_REFUSAL);
           const t0 = Date.now();
           const r = await runPlan((m, p, t) => (m === 'fill' ? fillChecked(p, t) : bridge.request(m, p, t)),
             { project, plan: a.plan, version: a.version, cases: (a.cases || []).filter((c) => typeof c === 'string'), draft: !!a.draft, tabId: a.tabId, evidence: a.evidence },
@@ -741,7 +770,8 @@ const TOOLS = [
 const INSTRUCTIONS = `SF Test Bridge: test Salesforce in the developer's own browser, with their own login, while they build (dev, sandboxes, POCs).
 REQUIRED: call browser_guide first, once per session. It holds the user's instructions (purpose, your role, rules, when to stop and ask). All other browser tools refuse until it has been read.
 Any command that changes data or the page also needs a brief agreed with the user (browser_brief); reading needs none.
-Rechecks and regressions use plan mode: fixed test cases saved in a plan and run exactly as saved (browser_plan).`;
+Rechecks and regressions use plan mode: fixed test cases saved in a plan and run exactly as saved (browser_plan).
+Guided mode: the user does every click and you point at the page with browser_highlight; nothing that acts on the page runs.`;
 const server = new Server({ name: 'sf-test-bridge', version: SERVER_VERSION }, { capabilities: { tools: {}, prompts: {} }, instructions: INSTRUCTIONS });
 
 // Guided start (a slash command in Claude Code): asks for what's missing,

@@ -45,6 +45,7 @@ It's built for the **developer's inner loop**: build in a sandbox, developer or 
 | **Lightning-aware actions** | Reads pages as text (shadow DOM and iframes included), fills fields by label (picklists, lookups, dates, multi-selects), clicks record actions, moves the Path. |
 | **Test cases in one call** | `browser_steps` runs a whole test case with expected results and returns PASS/FAIL per step, plus annotated screenshots as evidence and a review dashboard. |
 | **Plan mode for rechecks** | Save the cases that passed as a plan, then re-run them exactly as saved after your next change. Each run says what is newly failing, fixed or flaky. Switch it on from the extension, or let the agent switch it on for a regression. |
+| **Guided mode: you click, Claude points** | The agent highlights where to click on the page, with an arrow, what to do and why, and text to copy or **Paste & search**. You do every click; anything the agent tries itself is refused. Works in Setup too. |
 | **What changed, and why** | From Salesforce debug logs: each field's before → after and what set it (a flow element, an Apex line, a workflow rule or your input), with a timeline and a shareable `trace.md`. |
 | **Capture any change** | Catch the logs of an API call, an integration, a scheduled flow or a colleague's edit. Add logging for **any user**: integration and API-only users, Automated Process, guest and portal users. |
 | **Verify your deployment** | `sf_verify_change` reads your git diff and checks each change in the real org: deployed, matches the source, on the layout, and shows on the form. |
@@ -144,6 +145,7 @@ Inside the repository, `.mcp.json` (Claude Code) and `.vscode/mcp.json` (VS Code
 - **Your rules first.** Every agent session must read your instructions (`~/.sf-test-bridge/charter.md`) before any browser tool works, and agree a **brief** with you before changing data.
 - **Production is read-only** for agents until you allow writes for a set time. **Delete, Merge, Convert, Change Owner and mass updates** wait for your click in the popup, in any org.
 - **Allowed and blocked sites.** By default the agent works on record, list and app pages; Setup, builders and developer tools are blocked.
+- **Guided mode** refuses every click, keystroke and choice by the agent; only you can turn it off.
 - **Pause** in the popup stops everything at once.
 
 Full details: [Safety, privacy and allowed sites](docs/safety.md).

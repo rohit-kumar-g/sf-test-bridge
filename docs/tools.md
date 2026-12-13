@@ -19,6 +19,7 @@ Every tool the MCP server offers, how a whole test case runs in one call, and th
 | `browser_steps` | Run a whole test case (several actions with expected results) in one call; returns PASS/FAIL per step |
 | `browser_evidence` | Save annotated screenshots for test reports and open the evidence dashboard |
 | `browser_plan` | Test plans and plan mode: save fixed cases, lock them, run them exactly as saved, compare with the previous run |
+| `browser_highlight` | Show you where to act: a highlight, an arrow, what to do and why, and text to copy or paste. Used in guided mode |
 | `browser_wait_for`, `browser_options`, `browser_type`, `browser_select`, `browser_press_key`, `browser_hover`, `browser_scroll`, `browser_window` | Waiting and lower-level input |
 | `browser_console`, `browser_network`, `browser_dialog`, `browser_evaluate`, `browser_upload` | Debugging and testing helpers |
 | `browser_screenshot` | Visual UI review only. Every other tool returns text |
@@ -88,6 +89,31 @@ Compared with opp-v1-r3:
 ```
 
 Plans are kept in `plans/<project>/<plan>/v<N>.json` (installed from npm: `~/.sf-test-bridge/plans`; set `BROWSER_BRIDGE_PLANS_DIR` to keep them elsewhere, for example in your project). A locked version never changes: `action=revise` starts the next one. `action=run draft=true` tries a draft as a **trial** that is never compared.
+
+## Guided mode (you click, Claude points)
+
+In guided mode **you do every click, keystroke and choice**. The agent reads the page and shows you, on the page itself, where to act and why:
+
+- the element is highlighted (the rest of the page is dimmed), with an arrow from a card;
+- the card says what to do, why, and the step number;
+- text to type or search is on the card, with **Copy**, and **Paste & search** when the element takes typing (it pastes the text and presses Enter for you, only when you click it);
+- you just do the step: the extension sees it (a click on the element, Enter or Space on it, typing the text from the card, changing a value, Paste & search) and tells the agent. There is no Done button. **Stop** tells the agent to stop and ask you. You can drag the card out of the way.
+
+Every command that acts on the page is refused in guided mode, even ones that look harmless: clicks, fills, typing, keys, picklists, record actions, the Path tool (it clicks even to read), dialogs, uploads, JavaScript, hover, and going to another address in an open tab. Planned steps are refused too. Reading is allowed, and `browser_open` can still open a new tab on an allowed page.
+
+Turn it on in the popup (the mode picker next to each Claude session, or **Settings > New Claude sessions start in**), or ask the agent to guide you (`browser_plan action=mode mode=guided`). **Only you can turn it off**, in the popup.
+
+The agent finds the element by a ref from a snapshot, by its text, by a CSS selector, or by a **JS path** as DevTools "Copy JS path" gives it (`document.querySelector("one-app").shadowRoot.querySelector("#q")`). A JS path is only looked up, never run: anything other than element lookups is refused.
+
+```text
+browser_plan action=mode mode=guided reason="walk me through creating a permission set"
+browser_highlight text="Setup" role=["button"] step="1" title="Click the gear, then Setup" reason="Permission sets are in Setup." waitMs=120000
+  -> {"user": "clicked", "url": ".../lightning/setup/SetupOneHome/home"}
+browser_highlight selector="input[placeholder='Quick Find']" step="2" title="Search for Permission Sets" reason="Quick Find jumps to the page." paste="Permission Sets" waitMs=120000
+  -> {"user": "pasted"}
+```
+
+The answers: `clicked`, `pasted`, `entered`, `typed`, `changed` (the step is done: go on), `navigated`, `gone` (read the page again), `stopped` (stop and ask), `waiting` (no answer yet: `action=wait` waits again).
 
 ## Test evidence dashboard
 

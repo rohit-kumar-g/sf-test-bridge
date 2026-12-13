@@ -1,6 +1,6 @@
 {
   "name": "sf-test-bridge",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Let Claude Code (or any MCP client) test Salesforce in your own Chrome or Edge, with your existing logins: MCP server, browser extension and test evidence dashboard.",
   "keywords": [
     "mcp",

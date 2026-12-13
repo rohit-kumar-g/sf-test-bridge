@@ -37,6 +37,16 @@ In Claude Code, the `start-test` prompt (listed with the browser server's comman
 - your instructions file,
 - the optional Salesforce CLI.
 
+### Guided mode
+
+In guided mode you make every click; the agent only reads and points (see [Guided mode](tools.md#guided-mode-you-click-claude-points)).
+
+- **Nothing that acts on the page runs.** The extension checks an allow list of reading commands; everything else is refused, including commands added in later versions until they are reviewed. Plan steps are refused too.
+- **Only you turn it off**, in the popup. An agent can turn it on, but not off, and ending its session doesn't end it.
+- **The site lists don't apply** to reading and highlighting in the session's own tabs, because you decide every click: the agent can guide you through Setup, which is blocked by default. Lists set by your organization's policy still apply. Opening a new tab still follows the site lists.
+- The card's buttons work only for real clicks (a page's own scripts can't press them). **Paste & search** pastes only the text shown on the card, and never into a password field.
+- Agent text is shown as plain text, in an overlay the page can't read or style.
+
 ### Production orgs and destructive actions
 
 - **Production is read-only for AI agents.** The org type comes from the address: sandbox, developer and scratch orgs have their own parts in the hostname, and anything else counts as production. You can correct it in the popup (Control tab, "Org type"). Any change an agent tries in a production org is refused until you allow writes there for 15, 30 or 60 minutes (Control tab). **Stop** ends the window early.
@@ -51,6 +61,8 @@ In Claude Code, the `start-test` prompt (listed with the browser server's comman
   - `orgSetupReading: false`.
 
 ## Allowed sites
+
+These lists limit where the agent can act and read. In guided mode they don't apply to reading and highlighting (see above).
 
 Open the extension popup and go to the **Sites** tab. It has an **Allow** and a **Block** list; put one pattern on each line. **Test an address** shows whether Claude could act on a given URL with the lists as typed, before you save them.
 
