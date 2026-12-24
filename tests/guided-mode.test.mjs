@@ -30,7 +30,7 @@ const ACTING = [
   // reading the Path clicks too (it expands the key fields, or selects a stage)
   ['path', {}], ['path', { action: 'read' }], ['path', { action: 'read', stage: 'Closed' }],
   ['dialog', { accept: true }], ['dialog', { accept: false }],
-  ['navigate', { url: 'https://example.com' }], ['navigate', { action: 'back' }], ['navigate', { action: 'reload' }],
+  ['navigate', { url: 'https://example.com' }], ['navigate', { action: 'back' }], ['navigate', { action: 'reload' }], ['hardReload', {}],
   ['dismissAlerts', {}], ['window', { state: 'maximized' }], ['window', { zoom: 'in' }], ['window', { width: 800 }],
   ['somethingNew', {}],
 ];

@@ -7,6 +7,7 @@ Every tool the MCP server offers, how a whole test case runs in one call, and th
 | Tool | What it does |
 |---|---|
 | `browser_open`, `browser_navigate`, `browser_tabs`, `browser_close` | Open and manage tabs. Each Claude session's tabs open in its own window and a "Claude · <session>" tab group |
+| `browser_hard_reload` | Clear the cache of the tab's domain and reload, e.g. when a deploy doesn't show yet (IndexedDB too, so Lightning component data goes). You stay logged in |
 | `browser_end_session` | The session's browser work is done: release (or close) its tabs |
 | `browser_guide` | **Required first, once per session**: your instructions for the agent (purpose, role, rules, when to stop and ask) plus the current state |
 | `browser_brief` | Record the brief agreed with you (org, what to test, expected result, read-only or write). Required before any write |
@@ -114,6 +115,16 @@ browser_highlight selector="input[placeholder='Quick Find']" step="2" title="Sea
 ```
 
 The answers: `clicked`, `pasted`, `entered`, `typed`, `changed` (the step is done: go on), `navigated`, `gone` (read the page again), `stopped` (stop and ask), `waiting` (no answer yet: `action=wait` waits again).
+
+## Free walk (other sites, no brief)
+
+**Free walk** lets the agent work on sites outside Salesforce: a docs site, an internal tool, a test page.
+
+- **Only you turn it on**, in the popup: the mode picker next to the Claude session (Control tab), or **Settings > New Claude sessions start in** for every new session. It stays on until you switch it off. The agent can't turn it on.
+- **Outside Salesforce** the agent works as in explore mode, with **no brief**. Delete-type clicks (Delete, Merge, mass updates…) still wait for your **Approve** in the popup.
+- **The site lists still apply.** Add the sites you want in the popup's **Sites** tab: the default lists allow only Salesforce record and app pages.
+- **Salesforce pages keep every usual rule**: a brief before writes, production read-only, approvals, and staying in the brief's org.
+- Password fields and logins stay refused everywhere.
 
 ## Test evidence dashboard
 

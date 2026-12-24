@@ -1,9 +1,10 @@
 const $ = (id) => document.getElementById(id);
-const MODE_NAMES = { explore: 'Explore', plan: 'Plan', guided: 'Guided' };
+const MODE_NAMES = { explore: 'Explore', plan: 'Plan', guided: 'Guided', free: 'Free walk' };
 const MODE_TIPS = {
   explore: 'Explore: Claude decides the steps.',
   plan: 'Plan: Claude runs only saved test plans.',
   guided: 'Guided: you do every click. Claude shows you where and why. Only you can turn it off.',
+  free: 'Free walk: Claude works on other sites you allow (Sites tab), with no brief. Salesforce keeps the usual rules. Only you can turn it on.',
 };
 // Every action shows its outcome, so a click that did not take effect is visible.
 const OK_TEXT = { approval: (m) => (m.approve ? 'Approved.' : 'Denied.'), setOrgType: (m) => `Org type: ${m.type || 'detected from the address'}.`, prodWrites: (m) => (m.minutes ? `Writes allowed for ${m.minutes} min.` : 'Writes in production stopped.'), orgConsent: (m) => (m.allow ? 'Allowed.' : 'Revoked.'), setLaneMode: (m) => `${MODE_NAMES[m.mode] || 'Explore'} mode on.`, setDefaultMode: (m) => `New sessions start in ${(MODE_NAMES[m.mode] || 'Explore').toLowerCase()} mode.`, openDashboard: () => 'Dashboard opened.' };

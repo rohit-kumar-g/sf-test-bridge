@@ -27,7 +27,7 @@
     click: 'Clicking', fill: 'Filling fields', type: 'Typing', select: 'Choosing an option', upload: 'Uploading files',
     evaluate: 'Running JavaScript in the page', recordAction: 'Running a record action', key: 'Pressing keys',
     hover: 'Moving the mouse', options: 'Opening a dropdown', path: 'Using the Path tool (it clicks, even to read: use browser_snapshot)', dialog: 'Answering a dialog',
-    navigate: 'Changing the page', dismissAlerts: 'Closing messages', close: 'Closing a tab Claude did not open',
+    navigate: 'Changing the page', hardReload: 'Reloading the page', dismissAlerts: 'Closing messages', close: 'Closing a tab Claude did not open',
     window: 'Changing the window',
   };
 

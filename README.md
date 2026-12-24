@@ -146,6 +146,7 @@ Inside the repository, `.mcp.json` (Claude Code) and `.vscode/mcp.json` (VS Code
 - **Production is read-only** for agents until you allow writes for a set time. **Delete, Merge, Convert, Change Owner and mass updates** wait for your click in the popup, in any org.
 - **Allowed and blocked sites.** By default the agent works on record, list and app pages; Setup, builders and developer tools are blocked.
 - **Guided mode** refuses every click, keystroke and choice by the agent; only you can turn it off.
+- **Free walk** (only you turn it on) lets the agent work on other sites you allow, without a brief; Salesforce keeps every rule.
 - **Pause** in the popup stops everything at once.
 
 Full details: [Safety, privacy and allowed sites](docs/safety.md).

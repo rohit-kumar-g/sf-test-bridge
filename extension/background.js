@@ -119,7 +119,8 @@ function siteCheckLane(lane, url) {
 // For a tab: by the mode of the session that owns it.
 const siteCheckFor = (tabId, url) => siteCheckLane(S.lanes[S.owner[tabId]], url);
 const siteRefusal = (url, why) => `${url} is outside the sites the user allows Claude to work on (${why}). `
-  + 'Nothing was done on that page. The user manages the allowed and blocked sites in the SF Test Bridge popup.';
+  + 'Nothing was done on that page. The user manages the allowed and blocked sites in the SF Test Bridge popup (Sites tab), '
+  + 'or switches this session to guided mode (the user clicks, you only read and highlight), where their lists do not apply.';
 class SiteBlocked extends Error {}
 function assertSite(url, lane = null) {
   const c = lane ? siteCheckLane(lane, url) : siteCheck(url);
@@ -347,6 +348,7 @@ function laneOf(params) {
       lastTabId: null, windowId: null, color: LANE_COLORS.find((c) => !used.has(c)) || 'grey', since: Date.now(),
       ...(s?.agent && S.defaultMode === 'plan' ? { mode: PlanMode.makeMode('plan', 'user', 'new sessions start in plan mode (extension settings)') } : {}),
       ...(s?.agent && S.defaultMode === 'guided' ? { mode: PlanMode.makeMode('guided', 'user', 'new sessions start in guided mode (extension settings)') } : {}),
+      ...(s?.agent && S.defaultMode === 'free' ? { mode: PlanMode.makeMode('free', 'user', 'new sessions start in free walk (extension settings)') } : {}),
     };
     // A guided session that ended itself (or went idle) comes back guided:
     // ending the session is no way out of guided mode.
@@ -369,6 +371,13 @@ class GuidedOnly extends Error {}
 function requireWrite(params, what, verb = null) {
   const lane = laneOf(params);
   if (!lane.agent) return;
+  // free walk (turned on by the user): no brief outside Salesforce; a
+  // destructive action (Delete, Merge, ...) still waits for the user's approval
+  const here = params.__tabUrl || '';
+  if (PlanMode.freeWalk(lane, here, SitePolicy.orgInfo)) {
+    if (verb) assertApproved(lane, what, verb, here);
+    return;
+  }
   if (!lane.brief) {
     throw new BriefRequired(`${what} changes data or the page, so it needs a brief first: call browser_brief with org, target, expected and data: "write", as agreed with the user (instructions, section 5). Reading needs no brief.`);
   }
@@ -414,6 +423,8 @@ function assertApproved(lane, what, verb, url) {
 // With a brief, the lane stays in the brief's org.
 function assertBriefOrg(lane, url) {
   if (!lane.brief || !url || /^about:(blank|srcdoc)/.test(url)) return;
+  // free walk: sites outside Salesforce are not another org (other Salesforce orgs still are)
+  if (PlanMode.freeWalk(lane, url, SitePolicy.orgInfo)) return;
   if (!SitePolicy.sameOrg(lane.brief.org, url)) {
     let host = url;
     try { host = new URL(url).hostname; } catch { /* keep url */ }
@@ -1850,12 +1861,15 @@ const commands = {
     const lane = laneOf(p);
     const m = PlanMode.makeMode(p.mode, 'agent', p.reason);
     if (m.error) throw new Error(m.error);
+    if (m.mode === 'free' && lane.mode?.mode !== 'free') {
+      throw new Error('Only the user can turn free walk on, in the extension popup (the mode next to this session). Ask them if you need to work on sites outside Salesforce without a brief.');
+    }
     if (isGuided(lane) && m.mode !== 'guided') {
       throw new GuidedOnly(`This session is in guided mode${lane.mode.by === 'user' ? ', turned on by the user' : ''}. Only the user can turn it off, in the extension popup. Ask them if you need to act on the page yourself.`);
     }
     lane.mode = m;
     await saveSession();
-    const note = { plan: 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.', guided: 'Guided mode: the user does every click; show them where with browser_highlight. Only the user can turn it off.' }[m.mode] || 'Explore mode.';
+    const note = { plan: 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.', guided: 'Guided mode: the user does every click; show them where with browser_highlight. Only the user can turn it off.', free: 'Free walk (on).' }[m.mode] || 'Explore mode.';
     return { mode: m.mode, note };
   },
 
@@ -1869,8 +1883,10 @@ const commands = {
     let { url = 'about:blank', where } = p;
     await ready;
     if (S.paused) throw new Error('SF Test Bridge is paused by the user.');
-    assertSite(url);
     const lane = laneOf(p);
+    // guided mode: the user clicks, so opening a page to read and mark follows
+    // only the organization's lists (same as reading it)
+    assertSite(url, lane);
     assertBriefOrg(lane, url);
     where = where || S.openMode;
     let tab;
@@ -1947,7 +1963,7 @@ const commands = {
       } else start = () => chrome.tabs.update(tab.id, { url: p.url });
     } else if (action === 'back') start = () => chrome.tabs.goBack(tab.id);
     else if (action === 'forward') start = () => chrome.tabs.goForward(tab.id);
-    else if (action === 'reload') start = () => chrome.tabs.reload(tab.id);
+    else if (action === 'reload') start = () => chrome.tabs.reload(tab.id, { bypassCache: !!p.bypassCache });
     else throw new Error('give url, or action: back | forward | reload');
 
     const d = dbgRec(tab.id);
@@ -1986,6 +2002,20 @@ const commands = {
     step(tab.id, 'waiting for network idle');
     await waitIdle(tab.id, { timeoutMs: 8000 });
     return { ...(note ? { note } : {}), ...(await pageReport(tab.id, before)) };
+  },
+
+  // Clear what the browser cached for the tab's origin, then reload past the
+  // cache, IndexedDB included (Lightning keeps component data there). Cookies
+  // and local storage stay, so the login does too.
+  async hardReload(p) {
+    const tab = await tabFor(p);
+    let url;
+    try { url = new URL(tab.url); } catch { /* refused below */ }
+    if (!/^https?:$/.test(url?.protocol)) throw new Error(`hard reload needs an http(s) page; this tab is on ${tab.url || 'no page'}`);
+    step(tab.id, `clearing the cache of ${url.origin}`);
+    await chrome.browsingData.remove({ origins: [url.origin] }, { cache: true, cacheStorage: true, serviceWorkers: true, indexedDB: true });
+    const report = await commands.navigate({ ...p, tabId: tab.id, url: undefined, action: 'reload', bypassCache: true });
+    return { cacheCleared: url.origin, ...report };
   },
 
   async snapshot(p) {
@@ -2709,7 +2739,7 @@ const LEAVE_OK = new Set(['close', 'navigate', 'dialog']);
 const PASSIVE = new Set(['console', 'network', 'netMark', 'serverMessages']);
 // Default watchdog budgets, a few seconds under the MCP tool timeouts, used
 // when the hub does not send __budgetMs.
-const BUDGET = { highlight: 60_000, fill: 175_000, getText: 175_000, snapshot: 175_000, navigate: 85_000, evaluate: 125_000, upload: 115_000, path: 175_000, screenshot: 55_000 };
+const BUDGET = { highlight: 60_000, fill: 175_000, getText: 175_000, snapshot: 175_000, navigate: 85_000, hardReload: 85_000, evaluate: 125_000, upload: 115_000, path: 175_000, screenshot: 55_000 };
 const sec = (ms) => `${(ms / 1000).toFixed(1)}s`;
 
 async function probeTab(tabId) {
@@ -2782,7 +2812,7 @@ async function handle(method, params, reqId) {
         + 'Call browser_dialog (accept:true leaves/confirms, accept:false stays/cancels). If it says no dialog is showing, the dialog is displayed in the browser window itself: ask the user to answer it, or close this tab with browser_close and open the page again.');
     }
   }
-  const nav = method === 'navigate';
+  const nav = method === 'navigate' || method === 'hardReload';
   // a highlight is in the way of a command that acts (explore / plan mode)
   if (guides.has(tabId) && PlanMode.acts(method, params)) await clearGuide(tabId);
   if (d?.dialog && !dialogOk && !(nav && d.dialog.type === 'beforeunload' && /^(accept|dismiss)$/.test(params.onBeforeUnload || ''))) {
@@ -2942,7 +2972,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         send({ type: 'clear-org-cache', orgHost: msg.host || null });
         return { ok: true };
       case 'setLaneMode': {
-        // the user switches a session between explore and plan mode
+        // the user switches a session's mode (explore, plan, guided, free walk: free walk only here)
         const lane = S.lanes[String(msg.id)];
         if (!lane) return { ok: false, error: 'session not found' };
         const m = PlanMode.makeMode(msg.mode, 'user', msg.mode !== 'explore' ? 'turned on in the extension' : '');
@@ -2954,7 +2984,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         return { ok: true };
       }
       case 'setDefaultMode':
-        S.defaultMode = ['plan', 'guided'].includes(msg.mode) ? msg.mode : 'explore';
+        S.defaultMode = ['plan', 'guided', 'free'].includes(msg.mode) ? msg.mode : 'explore';
         await chrome.storage.local.set({ defaultMode: S.defaultMode });
         return { ok: true };
       case 'openDashboard': {

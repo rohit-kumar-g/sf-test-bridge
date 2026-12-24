@@ -35,6 +35,7 @@
   header #openDashboard { margin-left: auto; }
   .pill.plan { color: var(--accent, #0b5cab); border-color: currentColor; }
   .pill.guided { color: #c4664a; border-color: currentColor; }
+  .pill.free { color: #15803d; border-color: currentColor; }
   select.pill { padding: 1px 4px 1px 7px; background: var(--bg); font-size: 11px; cursor: pointer; }
 
   /* main tabs */
@@ -269,9 +270,9 @@
   </div>
   <div class="card stack">
     <div class="label">New Claude sessions start in</div>
-    <div class="muted">Plan mode runs only saved test plans. In guided mode you click and Claude shows you where.</div>
+    <div class="muted">Plan mode runs only saved test plans. In guided mode you click and Claude shows you where. Free walk: other sites you allow, no brief.</div>
     <div class="field">
-      <select id="defaultMode" aria-label="Mode of new Claude sessions"><option value="explore">Explore mode</option><option value="plan">Plan mode</option><option value="guided">Guided mode</option></select>
+      <select id="defaultMode" aria-label="Mode of new Claude sessions"><option value="explore">Explore mode</option><option value="plan">Plan mode</option><option value="guided">Guided mode</option><option value="free">Free walk</option></select>
     </div>
   </div>
   <div class="card stack">

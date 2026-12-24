@@ -184,7 +184,7 @@ const TOOLS = [
         extension: st ? `${st.browser} ${st.version}${st.paused ? ' (PAUSED by the user)' : ''}` : 'not connected (ask the user to open the browser with the extension)',
         versions: versionCheck(st?.version),
         brief: st?.brief || 'none yet: needed before any write (browser_brief)',
-        mode: st?.mode ? `${st.mode.mode}${st.mode.mode !== 'explore' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): ${st.mode.mode === 'plan' ? 'only planned steps act on the page (browser_plan)' : 'the user does every click; show them where with browser_highlight (instructions, section 8)'}` : ''}` : 'explore',
+        mode: st?.mode ? `${st.mode.mode}${st.mode.mode !== 'explore' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): ${{ plan: 'only planned steps act on the page (browser_plan)', guided: 'the user does every click; show them where with browser_highlight (instructions, section 8)', free: 'no brief needed on sites outside Salesforce; the site lists still apply; Salesforce pages keep every rule (instructions, section 9)' }[st.mode.mode] || ''}` : ''}` : 'explore',
         yourTabs: st?.controlledTabs || [],
         otherSessions: (st?.sessions || []).filter((x) => !x.you).map((x) => x.session),
         siteLists: st ? `${(st.sites?.allow || []).filter((l) => l && !String(l).startsWith('#')).length || 'any site'} allowed, ${(st.sites?.block || []).filter((l) => l && !String(l).startsWith('#')).length} blocked (browser_status shows them)` : undefined,
@@ -321,6 +321,18 @@ const TOOLS = [
       },
     },
     run: (a) => bridge.request('navigate', a, 90_000),
+  },
+  {
+    name: 'browser_hard_reload',
+    description: 'Hard reload a controlled tab with a clean cache for its domain: clears the browser\'s cached files, Cache Storage and service workers and IndexedDB (where Lightning keeps component data) for the tab\'s origin only, then reloads bypassing the cache. Use after a deploy when the page still shows the old version. Cookies and local storage are kept, so the login stays. Waits for load and network idle.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId,
+        onBeforeUnload: { type: 'string', enum: ['report', 'accept', 'dismiss'], description: 'When the page asks "Leave site?" (unsaved changes): report (default) = stay on the page and fail with that message; accept = reload and discard the changes; dismiss = stay and return normally with a note.' },
+      },
+    },
+    run: (a) => bridge.request('hardReload', a, 90_000),
   },
   {
     name: 'browser_end_session',
@@ -578,7 +590,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['mode', 'list', 'show', 'save', 'from_run', 'lock', 'revise', 'run', 'compare'] },
-        mode: { type: 'string', enum: ['plan', 'explore', 'guided'], description: 'mode: switch this session (omit to read it). guided: the user does every click and you point (browser_highlight); only the user can turn it off.' },
+        mode: { type: 'string', enum: ['plan', 'explore', 'guided'], description: 'mode: switch this session (omit to read it). guided: the user does every click and you point (browser_highlight); only the user can turn it off. (Free walk, for sites outside Salesforce, is turned on only by the user, in the popup.)' },
         reason: { type: 'string', description: 'mode: why (shown to the user in the extension popup), e.g. "regression after the Discount rule change"' },
         project: { type: 'string', description: 'The org or app under test (default "default"); the same as the evidence project' },
         plan: { type: 'string', description: 'Plan id, e.g. "discount-rule"' },
@@ -613,7 +625,7 @@ const TOOLS = [
       const project = a.project || 'default';
       switch (a.action) {
         case 'mode': {
-          if (!a.mode) return { ...(await sessionMode()), note: 'explore = you decide the steps; plan = only planned steps act on the page; guided = the user clicks, you point (browser_highlight)' };
+          if (!a.mode) return { ...(await sessionMode()), note: 'explore = you decide the steps; plan = only planned steps act on the page; guided = the user clicks, you point (browser_highlight); free = free walk, set by the user: no brief on sites outside Salesforce' };
           const r = await bridge.request('setMode', { mode: a.mode, reason: a.reason || '' });
           return { ...r, next: { plan: 'browser_plan action=list, then action=run plan=<id>', guided: 'read the page, then browser_highlight the first element to act on (title, reason, paste), with waitMs' }[a.mode] || 'explore as usual; save useful cases with browser_plan action=save' };
         }

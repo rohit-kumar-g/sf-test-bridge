@@ -2,10 +2,12 @@
 // the steps of a saved plan (the MCP server's plan runner marks those commands
 // with __plan). Reading and navigating stay allowed. Explore mode (the
 // default) is unchanged. Guided mode (the user clicks, Claude points) has its
-// own gate in guided.js. Loaded by background.js (importScripts) and by the
+// own gate in guided.js. Free walk (only the user turns it on, in the popup):
+// explore mode, but on sites outside Salesforce no brief is needed; Salesforce
+// pages keep every usual rule, and the site lists still apply. Loaded by background.js (importScripts) and by the
 // node tests (require).
 (function (root) {
-  const MODES = ['explore', 'plan', 'guided'];
+  const MODES = ['explore', 'plan', 'guided', 'free'];
   const NAV_KEYS = /^(Tab|Shift\+Tab|Escape|Esc|Arrow(Up|Down|Left|Right)|PageUp|PageDown|Home|End)$/i;
 
   // Does this command act on the page (as opposed to reading it)?
@@ -35,7 +37,13 @@
     return { mode, by: by === 'user' ? 'user' : 'agent', reason: String(reason || '').slice(0, 200), since: new Date().toISOString() };
   }
 
-  const api = { MODES, acts, planGate, makeMode };
+  // Free walk: does this page need no brief? Only outside Salesforce.
+  // isSalesforce(url) -> truthy for a Salesforce host (SitePolicy.orgInfo).
+  function freeWalk(lane, url, isSalesforce) {
+    return lane?.mode?.mode === 'free' && !isSalesforce(String(url || ''));
+  }
+
+  const api = { MODES, acts, planGate, makeMode, freeWalk };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.PlanMode = api;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

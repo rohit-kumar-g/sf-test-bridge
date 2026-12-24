@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The extension and the MCP server share one version number.
 
+## [Unreleased]
+
+### Added
+- `browser_hard_reload`: clears the cached files, Cache Storage and service workers of the tab's domain (only that origin), then reloads bypassing the cache. It also clears IndexedDB, where Lightning keeps component data. Cookies and local storage are kept, so you stay logged in. The extension now asks for the `browsingData` permission.
+- **Free walk** mode, for work on sites outside Salesforce. Only you turn it on, in the popup (the mode picker next to a session, or Settings for new sessions); it stays on until you turn it off, and the agent cannot turn it on. Outside Salesforce the agent works as in explore mode with no brief; destructive clicks still wait for your approval. The site lists still apply. Salesforce pages keep every rule (brief, production read-only, approvals, the brief's org).
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

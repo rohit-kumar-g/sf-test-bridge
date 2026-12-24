@@ -43,9 +43,18 @@ In guided mode you make every click; the agent only reads and points (see [Guide
 
 - **Nothing that acts on the page runs.** The extension checks an allow list of reading commands; everything else is refused, including commands added in later versions until they are reviewed. Plan steps are refused too.
 - **Only you turn it off**, in the popup. An agent can turn it on, but not off, and ending its session doesn't end it.
-- **The site lists don't apply** to reading and highlighting in the session's own tabs, because you decide every click: the agent can guide you through Setup, which is blocked by default. Lists set by your organization's policy still apply. Opening a new tab still follows the site lists.
+- **The site lists don't apply** to reading and highlighting in the session's own tabs, because you decide every click: the agent can guide you through Setup, which is blocked by default. Lists set by your organization's policy still apply. Opening a tab to read follows the same rule.
 - The card's buttons work only for real clicks (a page's own scripts can't press them). **Paste & search** pastes only the text shown on the card, and never into a password field.
 - Agent text is shown as plain text, in an overlay the page can't read or style.
+
+### Free walk
+
+Free walk lets the agent work on sites outside Salesforce without a brief (see [Free walk](tools.md#free-walk-other-sites-no-brief)).
+
+- **Only you turn it on**, in the popup: per session, or as the mode new sessions start in (Settings). It stays on until you turn it off; the agent cannot turn it on.
+- The **site lists still apply**, so the agent works only on the sites you add.
+- On **Salesforce pages nothing changes**: brief, production read-only, approvals and the brief's org all still apply.
+- **Destructive clicks** (Delete, Merge, mass updates…) still need your approval, on any site.
 
 ### Production orgs and destructive actions
 
