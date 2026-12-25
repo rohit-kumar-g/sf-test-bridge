@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+### Security
+- `ws` updated to 8.23.4: older versions can run out of memory when flooded with pings (GHSA-37g9-w4hg-h9qr).
+
 ## [0.7.0] - 2026-12-26
 
 ### Changed
@@ -129,6 +134,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - First public release: MCP server, Chrome/Edge extension and evidence dashboard. Claude reads pages as text, fills fields by label, runs test cases in one call and saves annotated screenshots as test evidence.
 
+[0.7.1]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/rohit-kumar-g/sf-test-bridge/compare/v0.4.0...v0.5.0
