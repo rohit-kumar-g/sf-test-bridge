@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { STATE_DIR } from './hub.js';
+import { STATE_DIR, TIMING } from './hub.js';
 
 export const ACTION_LOG = process.env.BROWSER_BRIDGE_ACTION_LOG || path.join(STATE_DIR, 'actions.jsonl');
 export const RUN_ID = `${new Date().toISOString().replace(/[:.]/g, '-')}_${crypto.randomBytes(3).toString('hex')}`;
@@ -21,16 +21,21 @@ function redact(action, args) {
   return a;
 }
 
-export function logAction(source, action, args, ok, result) {
+// chars: size of the reply the agent has to read. The dashboard's Performance page is made from this log.
+// ms: how long the call took; the extension's phases are added when known.
+// extra: what the call noted about itself (notes.js): phases, outcome (counts only).
+export function logAction(source, action, args, ok, result, ms, chars, extra) {
   if (process.env.BROWSER_BRIDGE_ACTION_LOG === 'off') return;
   try {
     fs.mkdirSync(path.dirname(ACTION_LOG), { recursive: true });
     let host = null;
     try { host = new URL(result?.url || args?.url).host; } catch { /* none */ }
+    const phases = { ...result?.[TIMING], ...extra?.phases };
     fs.appendFileSync(ACTION_LOG, JSON.stringify({
       time: new Date().toISOString(), target: host, username: null, source, runId: RUN_ID,
       action, write: typeof args?.write === 'boolean' ? args.write : !READ_ONLY.test(action), details: redact(action, args || {}),
       result: ok ? 'ok' : `error: ${String(result).slice(0, 300)}`,
+      ...(ms != null ? { ms } : {}), ...(chars ? { chars } : {}), ...(Object.keys(phases).length ? { phases } : {}), ...(extra?.outcome ? { outcome: extra.outcome } : {}),
     }) + '\n');
   } catch { /* logging must never break a tool call */ }
 }

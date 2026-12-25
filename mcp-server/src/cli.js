@@ -4,7 +4,7 @@
 //   node src/cli.js serve                      run a standalone hub (keeps the extension connected)
 //   node src/cli.js <command> ['<json>']       send one command, print the JSON result
 //   node src/cli.js screenshot '{}' --out a.png
-//   node src/cli.js charter [reset|diff]       the agent instructions file (path, default/customised)
+//   node src/cli.js charter [reset|diff]       the agent instructions (folder, default/customised)
 //   node src/cli.js doctor                     check the setup and say what to fix
 //   node src/cli.js debuglog [setup|start [15|30|60]|stop|remove|status|analyze [min]]   debug logs (setup: interactive)
 //
@@ -54,12 +54,12 @@ if (cmd === 'charter') {
   const { loadCharter, resetCharter, charterDiff } = await import('./charter.js');
   if (json === 'reset') {
     const c = resetCharter();
-    console.log(`Restored the default instructions: ${c.file}\nSessions read them again on their next tool call.`);
+    console.log(`Restored the default instructions.${c.backups.length ? `\nYour text was kept in:\n${c.backups.join('\n')}` : ''}\nSessions read them again on their next tool call.`);
   } else if (json === 'diff') {
     console.log(charterDiff());
   } else {
     const c = loadCharter();
-    console.log(`Agent instructions: ${c.customised ? `customised (edited ${c.edited})` : 'default'}\nFile: ${c.file}\nEdit it with any editor; every session reads the new text on its next tool call.\n'charter diff' shows your changes, 'charter reset' restores the default.`);
+    console.log(`Agent instructions: ${c.customised ? `customised (edited ${c.edited})` : 'default'}\nYour files: ${c.file}\nOne per mode (sf, plan, guided, free) plus core for all of them. Edit with any editor; sessions read the new text on their next tool call.\n'charter diff' shows your changes, 'charter reset' restores the default.`);
   }
   process.exit(0);
 }

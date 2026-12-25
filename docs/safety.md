@@ -16,7 +16,11 @@ What the bridge will and will not do, the rules every AI agent must follow, and 
 
 Every AI agent session **must read your instructions once** before it can use the browser: until it calls `browser_guide`, every browser tool refuses. The instructions say why the tool is installed, the agent's role and responsibilities, what it must never do, and to **stop and ask numbered questions** when a request is too vague to test, instead of trying random things.
 
-- **They are yours.** On first use they are written to `~/.sf-test-bridge/charter.md`. Edit that file with any editor; sessions that already read it are asked to read it again on their next tool call. `node mcp-server/src/cli.js charter diff` shows your changes, `charter reset` restores the default. Product updates never overwrite your file.
+- **One file for all modes, one per mode.** `core` holds what always applies (purpose, role, what never to do, the brief); `sf`, `plan`, `guided` and `free` hold one mode each. The agent gets `core` and the file of the session's mode, and is asked to read again when the mode changes.
+- **Add your own.** `~/.sf-test-bridge/instructions/` has an empty file with each of those names. What you write there is added after the default and wins where they disagree; with `replace` as its first line it replaces that default. Sessions are asked to read it again on their next tool call.
+- **Upgrades reach you.** The defaults ship with the product and your files are never overwritten. `node mcp-server/src/cli.js charter diff` shows your changes; `charter reset` sets them aside as `.bak` files.
+- **An older `charter.md`** that you edited still works: it takes the place of the defaults until you move your changes into the folder.
+- These are instructions to the agent. The blocks (brief before writes, guided mode, site lists) are enforced in code and editing a file does not switch them off.
 - **Editing them can't weaken the safety limits.** These are enforced in code whatever the text says: no logins or credential handling, the site lists, session lanes, and briefs.
 
 **Briefs.** Anything that changes data or the page needs a **brief** agreed with you first, recorded with `browser_brief`: the org, what to test, what counts as working, and whether test data may be created or changed (`read-only` or `write`). Reading needs no brief.
@@ -45,6 +49,7 @@ In guided mode you make every click; the agent only reads and points (see [Guide
 - **Only you turn it off**, in the popup. An agent can turn it on, but not off, and ending its session doesn't end it.
 - **The site lists don't apply** to reading and highlighting in the session's own tabs, because you decide every click: the agent can guide you through Setup, which is blocked by default. Lists set by your organization's policy still apply. Opening a tab to read follows the same rule.
 - The card's buttons work only for real clicks (a page's own scripts can't press them). **Paste & search** pastes only the text shown on the card, and never into a password field.
+- Each step is saved as a picture of the page in the evidence folder on your computer (off with `BROWSER_BRIDGE_EVIDENCE=off`). Like any screenshot, it shows what is on the page at that moment.
 - Agent text is shown as plain text, in an overlay the page can't read or style.
 
 ### Free walk
@@ -126,8 +131,10 @@ Everything stays on your machine. Nothing is sent anywhere except between the MC
 
 | Log | Where | Contents |
 |---|---|---|
-| **Action log** | `~/.sf-test-bridge/actions.jsonl` | One line per tool call. Typed text and sensitive-looking fields are redacted |
+| **Action log** | `~/.sf-test-bridge/actions.jsonl` | One line per tool call, with how long it took. Typed text and sensitive-looking fields are redacted |
 | **Raw traffic log** | `mcp-server/logs/extension-raw-<date>.log` | Every message between the MCP server and the extension, **unredacted**: page text, field values and screenshots (as base64) from the pages Claude works on |
+
+**Report to the developer.** Under **Performance** in the dashboard you can save a report about how the bridge performs for you. It has versions, the agent app and browser (known names only), times, counts (also of passed and failed checks), kinds of errors in the bridge's own words, and what you write in it; no org names or addresses, records, fields, values, page texts, briefs or user names. The page shows all of it first. Nothing is sent by itself: you save the file and decide who gets it. GitHub issues are public.
 
 > **Note:** the raw traffic log and the evidence folder (`~/.sf-test-bridge/` when installed from npm, `mcp-server/logs/` and `evidence/` from source) can contain data from your org, such as customer records. Treat them as confidential, don't share or commit them (in a checkout both are in `.gitignore`), and delete old ones when you no longer need them. Use `BROWSER_BRIDGE_RAW_LOG_DIR` to move the raw log and `BROWSER_BRIDGE_ACTION_LOG` to move or turn off (`off`) the action log.
 

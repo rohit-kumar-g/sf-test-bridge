@@ -44,7 +44,7 @@ const idx = fs.readFileSync(new URL('../mcp-server/src/index.js', import.meta.ur
 ok(/enum: \['plan', 'explore', 'guided'\]/.test(idx), 'browser_plan action=mode does not offer free walk to the agent');
 const popup = fs.readFileSync(new URL('../extension/popup.js', import.meta.url), 'utf8');
 ok(/free: 'Free walk'/.test(popup), 'the popup offers free walk');
-const charter = fs.readFileSync(new URL('../mcp-server/src/charter.default.md', import.meta.url), 'utf8');
-ok(/## 9\. Free walk/.test(charter) && /Only the user turns it on/.test(charter), 'the default instructions explain free walk');
+const charter = fs.readFileSync(new URL('../mcp-server/src/instructions/free.md', import.meta.url), 'utf8');
+ok(/# Free walk/.test(charter) && /Only the user turns it on/.test(charter), 'the default instructions explain free walk');
 
 console.log(`\nfree walk: ${n} checks passed`);

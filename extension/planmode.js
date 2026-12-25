@@ -28,7 +28,7 @@
     if (!acts(method, params || {})) return null;
     if (params && params.__plan && typeof params.__plan === 'object' && params.__plan.plan) return null;
     return 'This session is in plan mode: only planned steps run (browser_plan action=run). Reading is allowed. '
-      + 'To test something new, add it to a plan (browser_plan action=save), or switch to explore mode (browser_plan action=mode mode=explore).';
+      + 'To test something new, add it to a plan (browser_plan action=save), or switch to SF mode (browser_plan action=mode mode=explore).';
   }
 
   // A mode change: { mode, by, reason, since } or an error message.

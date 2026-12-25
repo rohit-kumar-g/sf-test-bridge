@@ -81,6 +81,15 @@ const SESSIONS_GRACE_MS = Number(process.env.BROWSER_BRIDGE_SESSIONS_GRACE_MS ||
 // How long a request waits for the extension to connect.
 const EXT_WAIT_MS = Number(process.env.BROWSER_BRIDGE_EXT_WAIT_MS || 35_000);
 
+// Commands that may sit through the extension's 180 s wait cycle for a slow
+// Salesforce save or flow: they must not be cut off before it ends. Short
+// timeouts are deliberate probes and stay as they are.
+const SLOW_METHODS = new Set(['open', 'navigate', 'hardReload', 'click', 'fill', 'recordAction', 'path', 'waitFor', 'key', 'type', 'select', 'upload', 'dialog']);
+const withWaitCycle = (method, ms) => (SLOW_METHODS.has(method) && ms >= 30_000 ? Math.max(ms, 200_000) : ms);
+
+// Where the extension spent its time on a result; for the action log, never sent to the agent.
+export const TIMING = Symbol('timing');
+
 export class Bridge extends EventEmitter {
   constructor({ port = 17345, token = loadToken(), allowedOrigins = [], session = makeSession() } = {}) {
     super();
@@ -308,6 +317,7 @@ export class Bridge extends EventEmitter {
   }
 
   async #hubRequest(method, params = {}, timeoutMs = 60_000) {
+    timeoutMs = withWaitCycle(method, timeoutMs);
     if (method === 'hub.status') return this.hubStatus();
     if (method === 'hub.use') {
       if (!this.extensions.has(params.id)) throw new Error(`no extension connection ${params.id}`);
@@ -385,6 +395,13 @@ export class Bridge extends EventEmitter {
 
   // ---------------- public ----------------
   async request(method, params = {}, timeoutMs = 60_000) {
+    const r = await this.#send(method, params, timeoutMs);
+    if (r && typeof r === 'object' && r.__ms) { r[TIMING] = r.__ms; delete r.__ms; }
+    return r;
+  }
+
+  async #send(method, params, timeoutMs) {
+    timeoutMs = withWaitCycle(method, timeoutMs);
     params = { ...params, __session: this.session };
     for (let i = 0; this.role === 'starting' && i < 50; i++) await new Promise((r) => setTimeout(r, 100));
     if (this.role === 'hub') return this.#hubRequest(method, params, timeoutMs);

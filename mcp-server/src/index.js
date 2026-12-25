@@ -6,8 +6,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, ListPromptsRequestSchema, GetPromptRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { Bridge, makeSession } from './hub.js';
 import { ACTION_LOG, logAction } from './actionlog.js';
-import { runSteps, STEP_ACTION_NAMES } from './steps.js';
-import { EvidenceRun, EVIDENCE_ROOT, listRuns, shown } from './evidence.js';
+import { countResults, note, withNotes } from './notes.js';
+import { optionsText, runSteps, STEP_ACTION_NAMES } from './steps.js';
+import { cleanResults, Guided, EvidenceRun, EVIDENCE_MODE, EVIDENCE_ROOT, listRuns, shown, Trail, session as evidenceSession, sessionRun, slug } from './evidence.js';
 import { loadCharter, gate } from './charter.js';
 import { runDoctor, versionCheck, SERVER_VERSION } from './doctor.js';
 import { loadProject, projectView } from './project.js';
@@ -15,17 +16,22 @@ import { orgInfo, prepareFill } from './orginfo.js';
 import { verifyChanges } from './changes.js';
 import { stateView, stop as dlStop, remove as dlRemove, analyzeWindow, traceWindow, lastSearch, readCapture, captureView, captureCheck, captureSend, captureStart, captureStop, captureSearch, captureExplain } from './debuglog.js';
 import { recordFromUrl } from './trace.js';
-import { savePlan, lockPlan, revisePlan, fromRun, listPlans, showPlan, runPlan, compareRuns } from './plans.js';
+import { savePlan, lockPlan, revisePlan, fromRun, listPlans, showPlan, runPlan, compareRuns, projectOf } from './plans.js';
 import { ensureDashboard } from './dashboard.js';
 import path from 'node:path';
+import fs from 'node:fs';
 
-// The session's mode (explore / plan / guided), kept by the extension per session.
+// The session's mode (explore = "SF" / plan / guided / free), kept by the extension per session.
+// The mode the gate checks against; null when the extension cannot say.
+async function liveMode() {
+  try { const st = await bridge.request('status', { __waitMs: 0 }, 8000); return st.mode?.mode || 'explore'; } catch { return null; }
+}
 async function sessionMode() {
   try { return (await bridge.request('status', { __waitMs: 0 }, 8000)).mode || { mode: 'explore' }; } catch { return { mode: 'explore' }; }
 }
 const GUIDED_MODE_REFUSAL = 'This session is in guided mode: the user makes every click, keystroke and choice, so steps that act on the page are not run. Show the user where to act with browser_highlight, one step at a time. Only the user can turn guided mode off (extension popup).';
 const READ_STEPS = new Set(['wait_for', 'get_text']);
-const PLAN_MODE_REFUSAL = 'This session is in plan mode: only planned steps run (browser_plan action=run). Reading is allowed. To test something new, add it to a plan (browser_plan action=save), or switch to explore mode (browser_plan action=mode mode=explore).';
+const PLAN_MODE_REFUSAL = 'This session is in plan mode: only planned steps run (browser_plan action=run). Reading is allowed. To test something new, add it to a plan (browser_plan action=save), or switch to SF mode (browser_plan action=mode mode=explore).';
 const evidenceSpec = {
   description: 'Test evidence (annotated screenshots saved to disk; only the folder path is returned). Omit for the default (BROWSER_BRIDGE_EVIDENCE: steps), false for none, or {project, run, case, mode: "steps"|"failures"|"off", description}. The same run name collects several calls (one test case each) into one test run.',
   anyOf: [{ type: 'boolean' }, {
@@ -45,8 +51,9 @@ const PORT = Number(process.env.BROWSER_BRIDGE_PORT || 17345);
 // This Claude session's lane in the browser. BROWSER_BRIDGE_SESSION names it
 // (tab group "Claude · <name>"); default: the project folder name.
 const SESSION = makeSession({ label: process.env.BROWSER_BRIDGE_SESSION, agent: true });
-// Hash of the instructions (charter) this session has read; null = not yet.
-let charterRead = null;
+// Instructions (charter) this session has read: mode -> hash. guideMode: the last one read.
+const charterRead = new Map();
+let guideMode = 'explore';
 // ---- debug logs (Phase 4) ----
 const debugLogDir = () => path.join(EVIDENCE_ROOT, 'debug-logs', new Date().toISOString().replace(/[:.]/g, '-'));
 async function currentOrgHost() {
@@ -62,9 +69,63 @@ async function currentTabUrl() {
     return (await bridge.request('tabs', {}, 10_000)).find((t) => t.tabId === st.lastTabId)?.url || null;
   } catch { return null; }
 }
+// Besides the write tools, these ask for the session's mode before running.
+const MODE_CHECK = new Set(['browser_open', 'browser_navigate', 'browser_highlight', 'browser_brief', 'browser_plan']);
 // When this session acted on the page (a change trace starts there).
 const WRITE_TOOLS = new Set(['browser_click', 'browser_fill', 'browser_type', 'browser_press_key', 'browser_select', 'browser_upload', 'browser_path', 'browser_record_action', 'browser_dialog', 'browser_steps', 'browser_evaluate']);
 const acted = { first: null, last: null };
+// Single actions made under a write brief are kept as evidence by the server.
+let trail = null;
+let askedResults = false; // browser_end_session asked for the result table
+// One evidence run per brief: filed under the org, named after what is tested.
+function nameSessionRun(brief) {
+  const org = /^(?:https?:\/\/)?([\w-]+)/.exec(String(brief.org || '').trim())?.[1];
+  const target = String(brief.target || '').replace(/\s+/g, ' ').trim();
+  if (!org || !target || (evidenceSession.title === target.slice(0, 120) && evidenceSession.project === slug(org))) return;
+  const now = new Date();
+  const at = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+  Object.assign(evidenceSession, { project: slug(org), run: `${slug(target, 40)}-${at}`, title: target.slice(0, 120), description: String(Array.isArray(brief.expected) ? brief.expected.join('; ') : brief.expected || '').slice(0, 500) });
+}
+// A highlight: the picture of it is saved first, then the user may click.
+const guided = new Guided();
+async function highlight(a) {
+  const action = a.action || 'show';
+  if (!['show', 'wait', 'clear'].includes(action)) throw new Error('action must be show, wait or clear');
+  const ask = (p, ms) => bridge.request('highlight', p, ms);
+  const waitFor = (ms, id) => ask({ action: 'wait', tabId: id, waitMs: ms }, Math.min(Math.max(0, ms), 600_000) + 75_000);
+  if (action !== 'show') {
+    const r = action === 'wait' ? await waitFor(a.waitMs ?? 60_000, a.tabId) : await ask(a, 75_000);
+    if (action === 'wait') guided.answer(r.tabId, r); else guided.leave(r.tabId);
+    return r;
+  }
+  if (!guided.on) return ask(a, Math.min(Math.max(0, a.waitMs || 0), 600_000) + 75_000);
+  const { waitMs, ...show } = a;
+  let at = await ask({ ...show, __save: true }, 75_000);
+  if (at.before) guided.answer(at.tabId, at.before);
+  if (!at.locked) return waitMs ? { ...at, ...(await waitFor(waitMs, at.tabId)) } : at; // an extension from before this
+  let picture;
+  for (let i = 0; !picture; i++) {
+    try { picture = await guided.save((m, p, t) => bridge.request(m, p, t), show, at); } catch (e) {
+      if (!i) { // once more, on a fresh highlight: the page may have changed under it
+        const next = await ask({ ...show, tabId: at.tabId, __save: true }, 75_000).catch(() => null);
+        if (next?.locked) { at = next; continue; }
+      }
+      await ask({ action: 'clear', tabId: at.tabId }, 20_000).catch(() => {});
+      throw new Error(`The picture of this step could not be saved (${e.message}), so the highlight was removed and the user could not click. Read the page and show the step again; if this repeats, tell the user.`);
+    }
+  }
+  await ask({ action: 'unlock', tabId: at.tabId, __saved: at.locked }, 20_000).catch(() => {}); // page gone: the wait below says so
+  const { locked, url, page, before, next, ...out } = at;
+  if (!waitMs) return { ...out, next: 'browser_highlight action=wait (waitMs) tells you what the user did' };
+  const r = await waitFor(waitMs, at.tabId);
+  guided.answer(at.tabId, r);
+  return { ...out, ...r };
+}
+async function trailNote(tool, args, ok, result) {
+  if (!trail) return '';
+  const dir = await trail.add((m, p, t) => bridge.request(m, p, t), tool, args, ok, result).catch(() => null);
+  return dir ? `\n(Evidence of single actions is saved automatically in ${dir}; browser_steps adds expected results and pass/fail.)` : '';
+}
 // Change trace as a few lines for a tool result.
 function traceText(r) {
   if (!r.used) return `\nChange trace: ${r.note}`;
@@ -151,50 +212,94 @@ const fieldSpec = {
   required: ['value'], // plus label or apiName
 };
 
+// Descriptions live in tools.json. The tool list carries only the short line and
+// the bare parameters; browser_tool_help gives the rest when a tool is needed.
+const CATALOG = new Map(JSON.parse(fs.readFileSync(new URL('./tools.json', import.meta.url), 'utf8')).map((t) => [t.name, t]));
+// without the parameter notes (a property that is itself named "description" stays)
+const bare = (v) => (Array.isArray(v) ? v.map(bare) : v && typeof v === 'object'
+  ? Object.fromEntries(Object.entries(v).filter(([k, x]) => !(k === 'description' && typeof x === 'string')).map(([k, x]) => [k, bare(x)])) : v);
+function paramNotes(schema, at = '', out = []) {
+  for (const [k, v] of Object.entries(schema?.properties || {})) {
+    if (typeof v.description === 'string') out.push(`${at}${k}: ${v.description}`);
+    paramNotes(v.items || v, `${at}${k}.`, out);
+  }
+  return out;
+}
+
+// A parameter a tool does not have is named in the result, never dropped silently.
+const STEP_KEYS = new Set(['action', 'name', 'stepTitle', 'expect', 'evidence', 'expected', 'save', 'dismissAlerts', 'allowStale', 'do', 'where', 'method']);
+function unknownParams(tool, args) {
+  const known = (name) => TOOLS.find((t) => t.name === name)?.inputSchema.properties || {};
+  const out = Object.keys(args).filter((k) => !(k in known(tool.name)));
+  if (tool.name === 'browser_steps') {
+    (Array.isArray(args.steps) ? args.steps : []).forEach((s, i) => {
+      const props = known(`browser_${s?.action}`);
+      if (Object.keys(props).length) out.push(...Object.keys(s).filter((k) => !(k in props) && !STEP_KEYS.has(k)).map((k) => `step ${i + 1} ${k}`));
+    });
+  }
+  return out.length ? `\n(Ignored, no such parameter: ${out.join(', ')})` : '';
+}
+
+// Complex tools: the first call returns their help instead of running, unless
+// this session has already had it.
+// (Writing plan cases needs it; from_run, list, run and the rest do not.)
+const HELP_FIRST = new Set(['browser_plan', 'browser_highlight']);
+const needsHelp = (name, args) => HELP_FIRST.has(name) && !helped.has(name) && (name !== 'browser_plan' || args.action === 'save');
+const helped = new Set();
+function toolHelp(name) {
+  const tool = TOOLS.find((x) => x.name === name);
+  if (!tool) return `## ${name}\nunknown tool`;
+  helped.add(name);
+  return `## ${name}\n${CATALOG.get(name).full}\n${paramNotes(tool.inputSchema).join('\n')}`.trim();
+}
+
 const TOOLS = [
   {
+    name: 'browser_tool_help',
+    inputSchema: { type: 'object', properties: { names: { type: 'array', items: { type: 'string' } } }, required: ['names'] },
+    run: (a) => [].concat(a.names || []).map(toolHelp).join('\n\n'),
+  },
+  {
     name: 'browser_status',
-    description: 'Show bridge status: which browser(s) are connected, hub role, this session and the other Claude sessions using the browser, this session\'s tabs, site lists. Pass use=<extension id> to switch between several connected browsers.',
     inputSchema: { type: 'object', properties: { use: { type: 'string' } } },
     run: async (a) => {
       if (a.use) await bridge.request('hub.use', { id: a.use });
       const hub = await bridge.request('hub.status');
       let browser = null;
       if (hub.extensions?.length) browser = await bridge.request('status', { __waitMs: 0 }).catch((e) => ({ error: e.message }));
-      const c = loadCharter();
+      const c = loadCharter(browser?.mode?.mode || guideMode);
       return {
         thisProcess: bridge.role, session: SESSION.label, actionLog: ACTION_LOG, ...hub, browser,
         versions: versionCheck(hub.extensions?.find((e) => e.active)?.version),
-        instructions: { read: charterRead === c.hash, version: c.customised ? `customised, edited ${c.edited.slice(0, 10)}` : 'default', file: c.file },
+        instructions: { read: charterRead.get(c.mode) === c.hash, version: c.customised ? `customised, edited ${c.edited.slice(0, 10)}` : 'default', file: c.file },
       };
     },
   },
   {
     name: 'browser_guide',
-    description: 'REQUIRED FIRST, once per session: the instructions for using SF Test Bridge (purpose, your role, rules, when to stop and ask, playbook), written by the user who installed it, plus the current state. Every other browser tool is refused until this has been read, and again after the user changes the instructions.',
     inputSchema: { type: 'object', properties: {} },
     run: async () => {
-      const c = loadCharter();
-      charterRead = c.hash;
       let st = null;
       try { st = await bridge.request('status', { __waitMs: 0 }, 8000); } catch { /* extension not connected */ }
+      const c = loadCharter(st?.mode?.mode || 'explore');
+      charterRead.set(c.mode, c.hash);
+      guideMode = c.mode;
       const state = {
         session: SESSION.label,
         instructions: c.customised ? `customised by the user (edited ${c.edited.slice(0, 10)})` : 'default',
         extension: st ? `${st.browser} ${st.version}${st.paused ? ' (PAUSED by the user)' : ''}` : 'not connected (ask the user to open the browser with the extension)',
         versions: versionCheck(st?.version),
         brief: st?.brief || 'none yet: needed before any write (browser_brief)',
-        mode: st?.mode ? `${st.mode.mode}${st.mode.mode !== 'explore' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): ${{ plan: 'only planned steps act on the page (browser_plan)', guided: 'the user does every click; show them where with browser_highlight (instructions, section 8)', free: 'no brief needed on sites outside Salesforce; the site lists still apply; Salesforce pages keep every rule (instructions, section 9)' }[st.mode.mode] || ''}` : ''}` : 'explore',
+        mode: st?.mode ? `${st.mode.mode}${st.mode.mode !== 'explore' ? ` (turned on by ${st.mode.by === 'user' ? 'the user' : 'an agent'}${st.mode.reason ? `: ${st.mode.reason}` : ''}): ${{ plan: 'only planned steps act on the page (browser_plan)', guided: 'the user does every click; show them where with browser_highlight (guided mode instructions)', free: 'no brief needed on sites outside Salesforce; the site lists still apply; Salesforce pages keep every rule (free walk instructions)' }[st.mode.mode] || ''}` : ''}` : 'explore',
         yourTabs: st?.controlledTabs || [],
         otherSessions: (st?.sessions || []).filter((x) => !x.you).map((x) => x.session),
         siteLists: st ? `${(st.sites?.allow || []).filter((l) => l && !String(l).startsWith('#')).length || 'any site'} allowed, ${(st.sites?.block || []).filter((l) => l && !String(l).startsWith('#')).length} blocked (browser_status shows them)` : undefined,
       };
-      return `${c.text.trim()}\n\n---\nCurrent state:\n${JSON.stringify(state, null, 1)}\n\nYou have read the instructions for this session. Follow them; start with section 5 (intake).`;
+      return `${c.text.trim()}\n\n---\nCurrent state:\n${JSON.stringify(state)}\n\nYou have read the instructions for this mode. Follow them${c.mode === 'guided' ? '' : '; start with Intake'}.`;
     },
   },
   {
     name: 'browser_brief',
-    description: 'Record the brief agreed with the user (instructions, section 5). Required before any command that changes data or the page (fill, typing, Save/Delete/Next clicks, record actions, Path moves, upload, evaluate, accepting dialogs); reading needs no brief. With a brief, this session stays in that org. Call again to change it (e.g. the user now allows writes).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -212,7 +317,6 @@ const TOOLS = [
   },
   {
     name: 'browser_org_info',
-    description: 'The org\'s setup as the logged-in user sees it, read with their own browser login (UI API; read-only; no brief needed; does not use the org\'s API limit): an object\'s fields (type, required, editable, formula, dependent picklists, lookups, help text), picklist values per record type, the edit layout (sections, required and read-only fields) and record types. Without object: the list of objects. Needs the user\'s permission for that org (extension popup); cached for 1 hour. Answers follow the user\'s own access: "cannot" means this user can\'t see it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -227,7 +331,6 @@ const TOOLS = [
   },
   {
     name: 'sf_verify_change',
-    description: 'Check what the developer just changed, in the real org. Reads the git diff of the Salesforce DX project (uncommitted + untracked by default, or since a ref, or a given file list), works out each changed component (fields, validation rules, flows, triggers, LWC, quick actions, layouts, Paths, permission sets) and: checks it against the org\'s setup (deployed? same type, picklist values, required, on the edit layout; handles the org\'s namespace), runs read-only UI checks (changed fields on the New form, picklist options), and lists the behaviour tests that need test data (validation rules, flows, triggers, LWC, actions) with how to run them. Read-only: run the behaviour tests yourself with browser_steps after agreeing a write brief. Returns a report you can show the user.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -241,12 +344,11 @@ const TOOLS = [
     run: async (a) => {
       const r = await verifyChanges({ request: (m, p, t) => bridge.request(m, p, t), root: a.path || process.cwd(), since: a.since, files: a.files, runUi: a.runUi !== false, org: a.org });
       const { report, ...details } = r;
-      return `${report}\n\n---\nDetails (JSON):\n${JSON.stringify(details, null, 1)}`;
+      return `${report}\n\n---\nDetails (JSON):\n${JSON.stringify(details)}`;
     },
   },
   {
     name: 'sf_project_info',
-    description: 'What the developer built, read from the local Salesforce DX project (no org access): objects with their fields (types, picklist values and dependencies, lookups, formulas), validation rules (condition and message), flows (record-triggered: object, when, entry criteria; screens), Apex triggers, LWC and where they are used, Lightning pages, layouts, permission sets, quick actions, Paths. Pass object for one object in detail. Use it to plan what to test.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -262,13 +364,11 @@ const TOOLS = [
   },
   {
     name: 'browser_doctor',
-    description: 'Check the setup and say what to fix: extension connected, versions match, not paused, site lists, window width, the instructions file, Salesforce CLI (optional). Read-only.',
     inputSchema: { type: 'object', properties: {} },
     run: () => runDoctor((m, p, t) => bridge.request(m, p, t)),
   },
   {
     name: 'browser_reload_extension',
-    description: 'Reload the browser extension from disk (after its code changed). Waits until it reconnects. Refused while another Claude session is running a command, unless force is true (a reload stops every command in flight).',
     inputSchema: { type: 'object', properties: { force: { type: 'boolean' } } },
     run: async (a) => {
       const r = await bridge.request('reload', { force: !!a.force });
@@ -279,7 +379,6 @@ const TOOLS = [
   },
   {
     name: 'browser_window',
-    description: 'Resize or maximize the window of a controlled tab and/or zoom the tab. Use a wider window to make Salesforce show more actions/columns, zoom out to fit more content. Zoom applies to that tab only. With no arguments it returns the current size, zoom and viewport.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -293,7 +392,6 @@ const TOOLS = [
   },
   {
     name: 'browser_open',
-    description: 'Open a URL in a new tab in the user\'s real browser profile (existing logins/SSO sessions apply). The tab goes into a "Claude" tab group (by default in a separate Claude window) and becomes the current tab. Returns tabId, title, url, alerts, open modal.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -306,13 +404,11 @@ const TOOLS = [
   },
   {
     name: 'browser_tabs',
-    description: 'List this session\'s tabs, and tabs the user shared that no session has claimed yet (all=true also lists other sessions\' tabs and the user\'s other tabs, which this session cannot act on).',
     inputSchema: { type: 'object', properties: { all: { type: 'boolean' } } },
     run: (a) => bridge.request('tabs', a),
   },
   {
     name: 'browser_navigate',
-    description: 'Navigate a controlled tab to a URL, or go back/forward/reload. Waits for load and network idle. If the page has unsaved changes and asks "Leave site?" (beforeunload), by default it stays on the page and returns that message at once.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -324,7 +420,6 @@ const TOOLS = [
   },
   {
     name: 'browser_hard_reload',
-    description: 'Hard reload a controlled tab with a clean cache for its domain: clears the browser\'s cached files, Cache Storage and service workers and IndexedDB (where Lightning keeps component data) for the tab\'s origin only, then reloads bypassing the cache. Use after a deploy when the page still shows the old version. Cookies and local storage are kept, so the login stays. Waits for load and network idle.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -336,23 +431,53 @@ const TOOLS = [
   },
   {
     name: 'browser_end_session',
-    description: 'Call when this session\'s browser work is done: stops its commands, releases its tabs (they stay open for the user, ungrouped) or closes them, and ends its lane. Happens automatically when the session exits or stays idle. closeTabs overrides the user\'s setting in the extension popup.',
-    inputSchema: { type: 'object', properties: { closeTabs: { type: 'boolean' } } },
-    run: (a) => bridge.request('endSession', a),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        results: {
+          type: 'array', description: 'One row per check of the task: what the user reads in the dashboard.',
+          items: { type: 'object', properties: { check: { type: 'string' }, result: { type: 'string', enum: ['pass', 'fail', 'not checked'] }, saw: { type: 'string', description: 'the fact seen; for not checked: why' } }, required: ['check', 'result'] },
+        },
+        closeTabs: { type: 'boolean' },
+      },
+    },
+    run: async (a) => {
+      // Tested something but no table: ask once. Plan runs have their own results.
+      if (a.results === undefined && !askedResults && EVIDENCE_MODE !== 'off' && [...evidenceSession.runs.values()].some((x) => !x.data.plan && !x.data.guided && fs.existsSync(x.file))) {
+        askedResults = true;
+        return 'Not ended yet: the user sees no result for this test. Call browser_end_session again with results: [{check, result: "pass" | "fail" | "not checked", saw}], one row per check of the task ([] if nothing was tested).';
+      }
+      askedResults = false;
+      const results = EVIDENCE_MODE === 'off' ? [] : cleanResults(a.results);
+      // reading only: nothing was recorded yet, the results still get a run
+      if (results.length && evidenceSession.run && ![...evidenceSession.runs.values()].some((x) => !x.data.guided)) EvidenceRun.open();
+      // guided steps nobody asked about: what the user did with them, if anything
+      for (const id of [...guided.open.keys()]) {
+        guided.answer(id, await bridge.request('highlight', { action: 'wait', tabId: id, waitMs: 0 }, 10_000).catch(() => null));
+        guided.leave(id);
+      }
+      const main = [...evidenceSession.runs.values()].filter((x) => fs.existsSync(x.file)).sort((x, y) => !!x.data.guided - !!y.data.guided || (y.data.cases?.length || 0) - (x.data.cases?.length || 0))[0];
+      if (results.length && main) main.finish(results);
+      note('outcome', countResults(results));
+      delete a.results;
+      const r = await bridge.request('endSession', a);
+      const runs = [...evidenceSession.runs.values()];
+      for (const x of runs) if (!x.data.finishedAt && fs.existsSync(x.file)) x.finish(); // not there: the user deleted it
+      evidenceSession.runs.clear();
+      return { ...r, ...(runs.length ? { evidence: runs.map((x) => shown(x)) } : {}), ...(results.length ? { resultsSaved: main ? results.length : 'none: no brief was recorded, so there is no run to save them in' } : {}) };
+    },
   },
   {
     name: 'browser_close',
-    description: 'Close a tab Claude controls.',
     inputSchema: { type: 'object', properties: { tabId } },
     run: (a) => bridge.request('close', a),
   },
   {
     name: 'browser_snapshot',
-    description: 'Text snapshot of the page: interactive elements with refs (e.g. [ref=e12]), headings, alerts and dialogs, across shadow DOM (LWC) and iframes. Use refs with the other tools. mode=full also includes visible text (record field values, table cells). Refs are stable while the element lives; re-snapshot after big re-renders.',
     inputSchema: {
       type: 'object',
       properties: {
-        tabId, mode: { type: 'string', enum: ['interactive', 'full'] }, maxChars: { type: 'integer', description: 'default 40000' },
+        tabId, mode: { type: 'string', enum: ['interactive', 'full'] }, maxChars: { type: 'integer', description: 'default 20000' },
         loadAll: { type: 'boolean', description: 'Scroll through the whole page first so lazily loaded sections (related lists, cards) are rendered.' },
       },
     },
@@ -360,7 +485,6 @@ const TOOLS = [
   },
   {
     name: 'browser_highlight',
-    description: 'Show the user where to act, on the page itself: a highlight around the element, an arrow from a card with what to do (title) and why (reason), and optional text to type or search (paste) with Copy and Paste & search buttons the user clicks. The user decides: they do the step themselves (the page tells you when: no button to press) or press Stop. This is how guided mode works (the user does every click; you only read and point), and it works in every mode. Find the element by ref, text, selector or jsPath (also through frames and shadow DOM). waitMs waits for the user\'s answer: clicked | pasted | entered | typed | changed (the step is done: go on), navigated | gone (read the page again), stopped (stop and ask the user), waiting (no answer yet). action=wait waits again; action=clear removes the highlight.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -379,11 +503,10 @@ const TOOLS = [
         waitMs: { type: 'integer', description: 'Wait up to this long for the user\'s answer (show: default 0 = return at once; wait: default 60000; max 600000).' },
       },
     },
-    run: (a) => bridge.request('highlight', a, Math.min(Math.max(0, a.waitMs ?? (a.action === 'wait' ? 60_000 : 0)), 600_000) + 75_000),
+    run: highlight,
   },
   {
     name: 'browser_click',
-    description: 'Click an element by ref, text/label or selector, using a real (trusted) mouse click at its position, with a DOM click fallback. Text targets search the topmost open modal (LWC / Flow / quick action) first, then the page. Returns the page state afterwards: url, alerts/toasts, open modal, new console errors and failed requests.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -398,7 +521,6 @@ const TOOLS = [
   },
   {
     name: 'browser_fill',
-    description: 'Fill form fields by their visible LABEL. Works for Salesforce record create/edit forms, LWC quick-action modals and Flow screens (modal or full page). Handles text, textarea, number, date/time pickers, checkbox/toggle, radio groups, checkbox groups, dual listboxes (multi-select picklists), native <select>, Lightning picklists (lightning-combobox: opens it and clicks the option) and lookups (types, waits for results, picks the matching record; clears an existing value first). Optionally clicks a submit button (e.g. "Save", "Next", "Finish") afterwards. Searches the topmost modal first.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -417,7 +539,6 @@ const TOOLS = [
   },
   {
     name: 'browser_record_action',
-    description: 'Click a Salesforce record action button by label (e.g. "Edit", "Clone", "Delete", "Change Owner", a custom quick action). Looks in the record highlights panel, then opens the "Show more actions" overflow menu if needed. Waits for the action modal and reports it (openModal).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -432,7 +553,6 @@ const TOOLS = [
   },
   {
     name: 'browser_path',
-    description: 'Salesforce Path on a record page. action "read" (default): stages as complete/current/incomplete, time in stage, key fields (label: value) and guidance; stage = show that stage\'s key fields and guidance. "select": click a stage. "mark": optionally select stage, then click the Path button (Mark as Current Stage / Mark Stage as Complete / Select Closed Stage) and return the outcome (stage changed or the validation error) with toasts. "editKeyFields": open the key fields\' Edit and list the editable fields; with fields, fill them and Save (submit), returning errors.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -451,7 +571,6 @@ const TOOLS = [
   },
   {
     name: 'browser_steps',
-    description: 'Run several browser actions in ONE call (saves a tool call per action). steps: ordered list of {action, ...that tool\'s parameters, expect?}. Actions: navigate, click, fill, record_action, path, wait_for, get_text, press_key, dialog, type, options. Optional per-step expect: {toast, error, fieldError, text, textGone, url, outcome, current} (case-insensitive substrings; with expect.error the step passes only if that error appears). Old alerts: toasts/errors left on screen from an earlier action never count; each step reports only the alerts it produced (older ones as "old alerts ignored"), expect.error also accepts the server\'s answer to the step\'s save (so the same error repeated in the same element still counts), and before an acting step with expect.error/expect.toast open toasts and error popovers are closed (per-step dismissAlerts: false keeps them, true always closes them; allowStale: true lets wait_for/expect.text/expect.toast accept text in an old alert). Stops at the first failing step. Returns one compact line per step and a final PASS/FAIL line. Example: open record, try a Path stage move expecting the validation error, fill the key field, retry, expect the stage change.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -462,7 +581,8 @@ const TOOLS = [
             type: 'object',
             properties: {
               action: { type: 'string', enum: STEP_ACTION_NAMES },
-              name: { type: 'string', description: 'Optional step description shown in the result.' },
+              name: { type: 'string', description: 'What this action does.' },
+              stepTitle: { type: 'string', description: 'On the first action of a test step: its title, e.g. "Create the opportunity".' },
               expect: {
                 type: 'object',
                 properties: {
@@ -487,7 +607,7 @@ const TOOLS = [
       const t0 = Date.now();
       const text = (await runSteps(
         (m, p, t) => (m === 'fill' ? fillChecked(p, t) : bridge.request(m, p, t)), a,
-        (action, params, ok, res) => logAction('sf-test-bridge (browser_steps)', `browser_${action}`, params, ok, ok ? res : res),
+        (action, params, ok, res, ms) => logAction('sf-test-bridge (browser_steps)', `browser_${action}`, params, ok, res, ms),
       )).text;
       if (a.trace && stateView().state === 'on') {
         const rec = typeof a.trace === 'object' && a.trace.recordId ? a.trace : recordFromUrl(await currentTabUrl()) || {};
@@ -502,7 +622,6 @@ const TOOLS = [
   },
   {
     name: 'browser_debuglog',
-    description: 'Debug logs, set up by the developer only (their Salesforce CLI: node mcp-server/src/cli.js debuglog setup; started from the extension popup). status: not set up / ready / on (org, user, minutes left). analyze: read the configured user\'s logs from the last N minutes (default 10) and give the root cause (the failure, the class / trigger and line matched to the local source, debug lines, DML); full logs are saved locally. trace: "what changed and why" when there is no error: finds the right log among many (time window from your first action, the record\'s last modified time, then a search of each log for the record and data changes) and returns the fields set, each with what set it (flow element, trigger / Apex line, workflow rule, the LWC that called the Apex) and its source file; trace.md (readable, shareable) and trace.json are saved; terms (comma-separated) keep only the logs that contain them and show where. status also returns the last "Find in logs" search from the extension popup (lastSearchByDeveloper, with its trace.md): read it when they say they searched the logs. Capture (shared with the extension popup of the developer: one capture, either side can start, stop, search or read it; each step is marked with who made it): capture_start marks "from now" (optional recordId / terms; logging must already be on: you cannot turn it on, the developer does in the popup); capture_stop marks the end; capture_search sets the search words (record ids, values, flow / element / class names) and fetches new logs: every log of every user in the window is listed with hints (has the record, has an error, changes data, where the words appear), ordered, none hidden; capture_view gives the capture (and catches up), with ids (comma-separated log ids) it explains those logs ("what changed and why", trace.md, every log of the window saved with an index) and with id it explains one. Read it when the developer says they captured something. Adding logging for another user is a button in the popup, for the developer only. status also says if a capture is running. stop: end the logging window now. remove: remove the setup from the org. You cannot set up or start debug logs; failed browser_steps runs get the root cause automatically while logging is on.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -550,7 +669,6 @@ const TOOLS = [
   },
   {
     name: 'browser_evidence',
-    description: 'Test evidence for reports. action "capture": annotated screenshot of the current tab (the element last clicked/typed into outlined, error messages and toasts boxed, a caption banner with the status) saved into project/run/case on disk; returns only the file path (no image, no tokens). "runs": list recent test runs with pass/fail totals. "dashboard": start the local evidence dashboard (TestRail-style runs, cases, steps, screenshots, reviewer results) and return its URL. browser_steps captures evidence automatically.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -569,7 +687,7 @@ const TOOLS = [
       if (a.action === 'dashboard') return { url: await ensureDashboard(), evidenceRoot: EVIDENCE_ROOT };
       if (a.action === 'runs') {
         const runs = listRuns();
-        return runs.length ? runs.map((r) => `${r.project}/${r.id}: ${r.title} - ${Object.entries(r.totals || {}).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ') || 'no cases'} (${r.cases} case(s), started ${r.startedAt})`).join('\n') : `no runs in ${EVIDENCE_ROOT}`;
+        return runs.length ? runs.map((r) => `${r.project}/${r.id}: ${r.title} - ${r.results ? `${['passed', 'failed', 'not checked'].map((k) => [k, r.results.filter((x) => x.result === k).length]).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ')}; steps: ` : ''}${Object.entries(r.totals || {}).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ') || 'no cases'} (${r.cases} case(s), started ${r.startedAt})`).join('\n') : `no runs in ${EVIDENCE_ROOT}`;
       }
       if (a.action !== 'capture') throw new Error('action must be capture, runs or dashboard');
       const run = EvidenceRun.open({ project: a.project, run: a.run });
@@ -585,7 +703,6 @@ const TOOLS = [
   },
   {
     name: 'browser_plan',
-    description: 'Plans: fixed test cases, run exactly as saved, for rechecks ("I built X last week, check it still works") and regressions after changes. Workflow: 1) save cases (action=save, or action=from_run to promote the passed steps of an earlier exploratory run into one case); 2) lock (freezes the version as the baseline); 3) mode=plan (or the user turns plan mode on in the extension popup): only planned steps can act on the page, reading stays allowed; 4) run: every case runs as saved, each case is listed even when not run, and the result is compared with the previous run (newly failing, fixed, still failing, flaky); 5) when behaviour changes on purpose: revise (new draft version), save, lock. A case is {caseId (stable, e.g. "TC01"), title, purpose?, steps, cleanup?}; a step is a browser_steps step plus expected (words, for the report) and save ("opp": keeps the Id of the record the step opened or created). Placeholders in step text: {{run}} (unique per run, for record names), {{stamp}}, {{today}}, {{today+7}}, {{opp}}, {{opp.url}}, {{opp.object}}. Each case needs at least one expect; cleanup steps always run after the case. In a run, a step whose command could not act (element not found, timeout) is retried once; a wrong result is never retried. In plan mode do not improvise: report failures as they are; to test something new, add it to the plan or switch to explore.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -616,13 +733,14 @@ const TOOLS = [
         run: { type: 'string', description: 'from_run: the evidence run to promote from. compare: the run to compare (default the latest)' },
         against: { type: 'string', description: 'compare: the run to compare with (default the one before)' },
         into: { type: 'object', properties: { caseId: { type: 'string' }, title: { type: 'string' }, purpose: { type: 'string' } }, description: 'from_run: the plan case to create' },
+        lock: { type: 'boolean', description: 'from_run: lock the plan at once' },
         draft: { type: 'boolean', description: 'run: try the unlocked draft (a trial run, never compared)' },
         tabId,
       },
       required: ['action'],
     },
     run: async (a) => {
-      const project = a.project || 'default';
+      const project = a.project || (['save', 'from_run'].includes(a.action) ? null : projectOf(a.plan)) || evidenceSession.project || 'default';
       switch (a.action) {
         case 'mode': {
           if (!a.mode) return { ...(await sessionMode()), note: 'explore = you decide the steps; plan = only planned steps act on the page; guided = the user clicks, you point (browser_highlight); free = free walk, set by the user: no brief on sites outside Salesforce' };
@@ -635,7 +753,10 @@ const TOOLS = [
         }
         case 'show': return showPlan({ project, plan: a.plan, version: a.version });
         case 'save': return savePlan({ project, plan: a.plan, title: a.title, description: a.description, evidence: a.evidence, cases: (a.cases || []).filter((c) => typeof c === 'object'), remove: a.remove });
-        case 'from_run': return fromRun({ project, plan: a.plan, run: a.run, cases: (a.cases || []).filter((c) => typeof c === 'string'), into: a.into || {} });
+        case 'from_run': {
+          const mine = sessionRun(a.run);
+          return fromRun({ project: mine?.project || project, planProject: project, plan: a.plan, run: mine?.id || a.run || evidenceSession.run, cases: (a.cases || []).filter((c) => typeof c === 'string'), into: a.into || {}, title: a.title, lock: !!a.lock });
+        }
         case 'lock': return lockPlan({ project, plan: a.plan });
         case 'revise': return revisePlan({ project, plan: a.plan });
         case 'compare': return compareRuns({ project, plan: a.plan, run: a.run, against: a.against }).text;
@@ -645,7 +766,8 @@ const TOOLS = [
           const t0 = Date.now();
           const r = await runPlan((m, p, t) => (m === 'fill' ? fillChecked(p, t) : bridge.request(m, p, t)),
             { project, plan: a.plan, version: a.version, cases: (a.cases || []).filter((c) => typeof c === 'string'), draft: !!a.draft, tabId: a.tabId, evidence: a.evidence },
-            (action, params, ok, res) => logAction('sf-test-bridge (browser_plan run)', `browser_${action}`, params, ok, res));
+            (action, params, ok, res, ms) => logAction('sf-test-bridge (browser_plan run)', `browser_${action}`, params, ok, res, ms));
+          note('outcome', countResults(Object.values(r.results).map((x) => ({ result: x.status }))));
           return r.ok ? r.text : `${r.text}${await debugLogNote(t0)}`;
         }
         default: throw new Error('action must be mode, list, show, save, from_run, lock, revise, run or compare');
@@ -654,13 +776,16 @@ const TOOLS = [
   },
   {
     name: 'browser_options',
-    description: 'List the options of a picklist/combobox/lookup dropdown (opens it if closed). Target by field label, ref, text or selector.',
-    inputSchema: { type: 'object', properties: { tabId, label: { type: 'string', description: 'Field label' }, ...target } },
-    run: (a) => bridge.request('options', a),
+    inputSchema: { type: 'object', properties: {
+        tabId, label: { type: 'string', description: 'Field label' }, ...target,
+        labels: { type: 'array', items: { type: 'string' }, description: 'Several field labels: all their dropdowns are read in this one call.' },
+        keepOpen: { type: 'boolean', description: 'Leave the dropdown open (default: it is closed again; to choose a value use browser_fill).' },
+      },
+    },
+    run: async (a) => optionsText(await bridge.request('options', a, Array.isArray(a.labels) ? 180_000 : undefined)),
   },
   {
     name: 'browser_type',
-    description: 'Type text into a specific element (ref/text/selector). Clears it first by default. Uses trusted keyboard input. For filling forms by label prefer browser_fill.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -677,31 +802,26 @@ const TOOLS = [
   },
   {
     name: 'browser_select',
-    description: 'Select option(s) in a native <select> by value or label. For Lightning picklists use browser_fill.',
     inputSchema: { type: 'object', properties: { tabId, ...target, values: { type: 'array', items: { type: 'string' } } }, required: ['values'] },
     run: (a) => bridge.request('select', a),
   },
   {
     name: 'browser_press_key',
-    description: 'Press a key or combo (Enter, Escape, Tab, ArrowDown, Backspace, Control+A, Shift+Tab, ...), optionally focusing an element first.',
     inputSchema: { type: 'object', properties: { tabId, key: { type: 'string' }, repeat: { type: 'integer' }, ...target }, required: ['key'] },
     run: (a) => bridge.request('key', a),
   },
   {
     name: 'browser_hover',
-    description: 'Move the mouse over an element (menus, tooltips).',
     inputSchema: { type: 'object', properties: { tabId, ...target } },
     run: (a) => bridge.request('hover', a),
   },
   {
     name: 'browser_scroll',
-    description: 'Scroll an element into view (ref/text/selector), or scroll the page by dy pixels / direction.',
     inputSchema: { type: 'object', properties: { tabId, ...target, dy: { type: 'integer' }, direction: { type: 'string', enum: ['up', 'down'] } } },
     run: (a) => bridge.request('scroll', a),
   },
   {
     name: 'browser_screenshot',
-    description: 'LAST RESORT. Screenshot for VISUAL UI/UX REVIEW ONLY (layout, styling, alignment, visual regressions). Never use it to read data, check values, find elements or confirm an action worked: browser_snapshot, browser_get_text and the action results already return that as text, far cheaper. Viewport, full page, or one element (ref/text/selector).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -714,13 +834,11 @@ const TOOLS = [
   },
   {
     name: 'browser_get_text',
-    description: 'Visible text of the page (all frames, through shadow DOM) or of one element. Good for reading record details, tables, error messages.',
     inputSchema: { type: 'object', properties: { tabId, ...target, maxChars: { type: 'integer', description: 'default 20000' }, loadAll: { type: 'boolean', description: 'Scroll the whole page first (lazy loading).' } } },
     run: (a) => bridge.request('getText', a, 180_000),
   },
   {
     name: 'browser_wait_for',
-    description: 'Wait until text appears/disappears, a selector appears/disappears, the URL contains a string, or the network is idle. Without conditions it just waits timeoutMs. text found only in a toast/alert left over from an earlier action does not count (allowStale: true accepts it).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -733,13 +851,11 @@ const TOOLS = [
   },
   {
     name: 'browser_evaluate',
-    description: 'Evaluate a JavaScript expression in the page (top frame, page world) and return the JSON result. Promises are awaited.',
     inputSchema: { type: 'object', properties: { tabId, expression: { type: 'string' }, timeoutMs: { type: 'integer' } }, required: ['expression'] },
     run: (a) => bridge.request('evaluate', a, 130_000),
   },
   {
     name: 'browser_console',
-    description: 'Console messages and uncaught exceptions captured in the tab (captured from the moment Claude opened/attached to it).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -751,7 +867,6 @@ const TOOLS = [
   },
   {
     name: 'browser_network',
-    description: 'Network requests captured in the tab (method, status, type, url, duration). failedOnly=true for errors (>=400 / failed). Pass requestId to fetch a response body (e.g. an Aura/Apex error payload).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -764,13 +879,11 @@ const TOOLS = [
   },
   {
     name: 'browser_dialog',
-    description: 'Accept or dismiss a JavaScript alert/confirm/prompt/beforeunload dialog that is blocking the tab.',
     inputSchema: { type: 'object', properties: { tabId, accept: { type: 'boolean' }, promptText: { type: 'string' } } },
     run: (a) => bridge.request('dialog', a),
   },
   {
     name: 'browser_upload',
-    description: 'Set files on a file input (or a component containing one, e.g. lightning-file-upload). Paths are absolute local paths.',
     inputSchema: { type: 'object', properties: { tabId, ...target, paths: { type: 'array', items: { type: 'string' } } }, required: ['paths'] },
     run: (a) => bridge.request('upload', a, 120_000),
   },
@@ -781,6 +894,7 @@ const TOOLS = [
 // ---------------------------------------------------------------------------
 const INSTRUCTIONS = `SF Test Bridge: test Salesforce in the developer's own browser, with their own login, while they build (dev, sandboxes, POCs).
 REQUIRED: call browser_guide first, once per session. It holds the user's instructions (purpose, your role, rules, when to stop and ask). All other browser tools refuse until it has been read.
+Tool descriptions are short: before first using a tool with options you are unsure of, call browser_tool_help with its name (several at once is fine). browser_highlight and browser_plan action=save return their help on the first call instead of running: read it and call again.
 Any command that changes data or the page also needs a brief agreed with the user (browser_brief); reading needs none.
 Rechecks and regressions use plan mode: fixed test cases saved in a plan and run exactly as saved (browser_plan).
 Guided mode: the user does every click and you point at the page with browser_highlight; nothing that acts on the page runs.`;
@@ -810,7 +924,7 @@ server.setRequestHandler(GetPromptRequestSchema, async (req) => {
       content: {
         type: 'text',
         text: `I want to test something with SF Test Bridge.\n\nWhat I've given so far:\n${known}\n\n`
-          + 'First call browser_guide and follow its instructions. If anything in section 5 (intake) is missing or unclear, ask me all of it at once as numbered questions with options or defaults, and do nothing in the browser yet. '
+          + 'First call browser_guide and follow its instructions. If anything under Intake is missing or unclear, ask me all of it at once as numbered questions with options or defaults, and do nothing in the browser yet. '
           + 'When the brief is complete, restate it in two lines, record it with browser_brief, and start.',
       },
     }],
@@ -818,35 +932,61 @@ server.setRequestHandler(GetPromptRequestSchema, async (req) => {
 });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+  tools: TOOLS.map(({ name, inputSchema }) => ({ name, description: CATALOG.get(name).short, inputSchema: bare(inputSchema) })),
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
+// Once per session, for the Performance page: which agent app, browser and
+// extension version. Written beside the first call; nothing waits for it.
+let setupLogged = false;
+async function logSetup() {
+  if (setupLogged) return;
+  setupLogged = true;
+  const app = server.getClientVersion();
+  const ext = await bridge.request('hub.status', {}, 5000).then((h) => h.extensions?.find((e) => e.active), () => null);
+  const major = /(?:Edg|OPR|Chrome)\/(\d+)/.exec((/Edg\/\d+|OPR\/\d+/.exec(ext?.userAgent || '') || [ext?.userAgent || ''])[0])?.[1];
+  logAction('sf-test-bridge (setup)', 'setup', { write: false, app: app ? `${app.name} ${app.version}` : null, browser: ext ? [ext.browser, major].filter(Boolean).join(' ') : null, extension: ext?.version || null }, true);
+}
+
+server.setRequestHandler(CallToolRequestSchema, (req) => withNotes(async (notes) => {
   const tool = TOOLS.find((t) => t.name === req.params.name);
   if (!tool) return { isError: true, content: [{ type: 'text', text: `unknown tool ${req.params.name}` }] };
   // keys starting with "__" are set only by the server (e.g. __plan: a planned step)
   const args = Object.fromEntries(Object.entries(req.params.arguments || {}).filter(([k]) => !k.startsWith('__')));
   // The user's instructions must be read first (once per session, and again after they change).
-  const refusal = gate(tool.name, charterRead);
+  const refusal = gate(tool.name, charterRead, charterRead.size && (WRITE_TOOLS.has(tool.name) || MODE_CHECK.has(tool.name)) ? (await liveMode()) || guideMode : guideMode);
   if (refusal) {
     logAction('sf-test-bridge', tool.name, args, false, refusal);
     return { isError: true, content: [{ type: 'text', text: refusal }] };
   }
+  if (needsHelp(tool.name, args)) {
+    const text = `Not run yet: first use of ${tool.name}. Read this, then call it again.\n\n${toolHelp(tool.name)}`;
+    logAction('sf-test-bridge', tool.name, args, false, 'help shown first');
+    return { content: [{ type: 'text', text }] };
+  }
+  const ignored = unknownParams(tool, args);
   if (WRITE_TOOLS.has(tool.name)) { acted.last = Date.now() - 2000; acted.first ??= acted.last; }
+  const c0 = Date.now();
   try {
     const result = await tool.run(args);
-    logAction('sf-test-bridge', tool.name, args, true, result);
+    if (tool.name === 'browser_brief') nameSessionRun(args);
+    if (tool.name === 'browser_brief') trail = args.data === 'write' ? trail || new Trail({ session: process.env.BROWSER_BRIDGE_SESSION?.replace(/[^\w-]/g, '') }) : null;
+    const saved = await trailNote(tool.name, args, true, result);
+    // logged after the evidence screenshot: that time is the bridge's, not the agent's
+    logAction('sf-test-bridge', tool.name, args, true, result, Date.now() - c0, result?.image ? 0 : (typeof result === 'string' ? result : JSON.stringify(result) || '').length, notes);
+    if (tool.name === 'browser_guide') logSetup().catch(() => {});
     if (result && typeof result === 'object' && result.image) {
       const { image, mimeType, ...meta } = result;
       return { content: [{ type: 'image', data: image, mimeType }, { type: 'text', text: JSON.stringify(meta) }] };
     }
-    const text = typeof result === 'string' ? result : JSON.stringify(result, null, 1);
-    return { content: [{ type: 'text', text }] };
+    const text = typeof result === 'string' ? result : JSON.stringify(result);
+    return { content: [{ type: 'text', text: `${text}${ignored}${saved}` }] };
   } catch (e) {
-    logAction('sf-test-bridge', tool.name, args, false, e.message);
-    return { isError: true, content: [{ type: 'text', text: e.message }] };
+    const saved = await trailNote(tool.name, args, false, e.message);
+    logAction('sf-test-bridge', tool.name, args, false, e.message, Date.now() - c0, String(e.message).length, notes);
+    const hint = tool.name === 'browser_tool_help' ? '' : `\n(Full usage: browser_tool_help names=["${tool.name}"])`;
+    return { isError: true, content: [{ type: 'text', text: `${e.message}${ignored}${hint}${saved}` }] };
   }
-});
+}));
 
 await server.connect(new StdioServerTransport());
 process.stdin.on('close', () => { bridge.close(); process.exit(0); });

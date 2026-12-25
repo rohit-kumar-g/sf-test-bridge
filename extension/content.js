@@ -784,8 +784,18 @@
     for (let n = el; n && n.nodeType === 1; n = composedParent(n)) if (n.getAttribute('role') === r) return n;
     return null;
   }
+  // The two lists of a dual listbox ("Available" / "Chosen") are always on the
+  // page: never the dropdown of another field.
+  const inDualList = (lb) => {
+    for (let n = lb, i = 0; n && n.nodeType === 1 && i < 8; n = composedParent(n), i++) {
+      if (n.localName === 'lightning-dual-listbox' || (typeof n.className === 'string' && /\bslds-dueling-list\b/.test(n.className))) return true;
+    }
+    return false;
+  };
   // Options of an open dropdown belonging to combobox `el`.
-  function listOptions(el, prefix) {
+  // strict: only this field's own open dropdown, never one another field left open.
+  function listOptions(el, prefix, strict) {
+    if (strict && el.getAttribute('aria-expanded') === 'false') return { open: false, options: [] };
     let box = null;
     const ids = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
     if (ids) {
@@ -796,10 +806,10 @@
       }
     }
     for (let n = composedParent(el), i = 0; !box && n && n.nodeType === 1 && i < 8; n = composedParent(n), i++) {
-      const lb = deepQueryAll('[role=listbox]', { body: n }).find(visible);
+      const lb = deepQueryAll('[role=listbox]', { body: n }).find((x) => visible(x) && !inDualList(x));
       if (lb) box = lb;
     }
-    if (!box) box = deepQueryAll('[role=listbox]').filter(visible).pop() || null;
+    if (!box) box = deepQueryAll('[role=listbox]').filter((x) => visible(x) && !inDualList(x)).pop() || null;
     const inputValue = el.localName === 'input' ? el.value : undefined;
     // Spinner in the field (lightning-base-combobox shows one in the input
     // while searching) or in the dropdown.
@@ -1065,7 +1075,8 @@
   function inErrorState(el) {
     let n = el;
     for (let i = 0; n && n.nodeType === 1 && i < 6; i++, n = composedParent(n)) {
-      if (typeof n.className === 'string' && /\bslds-has-error\b/.test(n.className)) return true;
+      // screen flows mark their field errors with their own class
+      if (typeof n.className === 'string' && /\bslds-has-error\b|\bflowruntime-input-error\b/.test(n.className)) return true;
     }
     return false;
   }
@@ -1218,13 +1229,74 @@
     const top = mods[mods.length - 1];
     let controls = 0;
     let spinner = false;
+    let flow = false; // every screen of a flow has the same modal title
+    const names = [];
     walk(top, (el) => {
       if (!displayed(el)) return 'skip';
+      if (/^(flowruntime-|lightning-flow)/.test(el.localName)) flow = true;
       const cls = typeof el.className === 'string' ? el.className : '';
       if (el.localName === 'lightning-spinner' || /\bslds-spinner\b/.test(cls)) { if (visible(el)) spinner = true; return 'skip'; }
-      if (isLeafControl(el, role(el)) && visible(el) && !/^(close|cancel and close)$/i.test(accName(el))) controls++;
+      if (isLeafControl(el, role(el)) && visible(el) && !/^(close|cancel and close)$/i.test(accName(el))) { controls++; names.push(accName(el)); }
     });
-    return { open: true, title: mods.map(modalTitle).join(' > '), ready: controls >= 1 && !spinner, controls, spinner };
+    return { open: true, title: mods.map(modalTitle).join(' > '), ready: controls >= 1 && !spinner, controls, spinner, ...(flow ? { screen: names.join('|') } : {}) };
+  }
+
+  // ---------- page changes ----------
+  // One observer remembers when the page last changed, so a wait ends as soon as
+  // it is quiet instead of comparing samples. It stops by itself when unused.
+  const pageWatch = { obs: null, roots: new WeakSet(), last: 0, asked: 0, wake: new Set() };
+  function watchRoot(root) {
+    if (pageWatch.roots.has(root)) return;
+    pageWatch.roots.add(root);
+    pageWatch.obs.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden', 'disabled', 'aria-hidden', 'aria-busy', 'aria-disabled'] });
+  }
+  const watchInside = (el) => walk(el, (n) => { const sr = shadowOf(n); if (sr) watchRoot(sr); }); // native shadow roots
+  function watchPage() {
+    pageWatch.asked = Date.now();
+    if (pageWatch.obs) return;
+    pageWatch.last = Date.now();
+    pageWatch.obs = new MutationObserver((recs) => {
+      const now = Date.now();
+      if (now - pageWatch.asked > 15_000 && !pageWatch.wake.size) { pageWatch.obs.disconnect(); pageWatch.obs = null; pageWatch.roots = new WeakSet(); return; }
+      // scripts and styles added to the head, and the bridge's own overlay, are no change
+      if (recs.every((r) => (r.target.nodeType === 1 ? r.target : r.target.parentElement)?.closest?.('head, [data-cbb-overlay]'))) return;
+      pageWatch.last = now;
+      for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1) watchInside(n);
+      for (const f of pageWatch.wake) f();
+    });
+    watchRoot(document);
+    if (document.documentElement) watchInside(document.documentElement);
+  }
+  // Resolves { quiet: true } once nothing changed for `ms`, at least `hold` ms
+  // after the call, with no spinner on screen and an open modal showing its
+  // controls (one that never gets any, e.g. a plain message box, counts after a
+  // second without a change). leave: the title of a modal that is closing; not quiet while it is
+  // open. After maxMs: { quiet: false }; calm: only the changes went on.
+  function whenQuiet({ ms = 250, hold = 0, maxMs = 3000, leave = null } = {}) {
+    watchPage();
+    const t0 = Date.now();
+    return new Promise((done) => {
+      let timer;
+      const look = () => {
+        clearTimeout(timer);
+        const now = Date.now();
+        const left = Math.max(pageWatch.last + ms, t0 + hold) - now;
+        const over = now - t0 >= maxMs;
+        if (left <= 0 || over) {
+          const m = modalState();
+          const calm = document.readyState !== 'loading' && (!m.open || m.ready || (!m.spinner && now - pageWatch.last >= 1000)) && !(leave && m.open && m.title === leave) && !/^Loading\b/i.test(document.title) && !methods.busy();
+          if (over || calm) {
+            pageWatch.wake.delete(look);
+            pageWatch.asked = now;
+            return done({ quiet: calm && left <= 0, calm, idleMs: now - pageWatch.last });
+          }
+        }
+        // the observer calls this again after a change; the timer also sees what CSS alone changes
+        timer = setTimeout(look, Math.min(left > 0 ? left : 120, Math.max(1, t0 + maxMs - now)));
+      };
+      pageWatch.wake.add(look);
+      look();
+    });
   }
 
   // ---------- lazy loading ----------
@@ -1459,6 +1531,9 @@
     .ring.nodim{box-shadow:0 0 0 4px rgba(217,119,87,.28),0 6px 24px rgba(217,119,87,.35)}
     .ring::after{content:"";position:absolute;inset:-3px;border-radius:12px;border:3px solid ${ACCENT};animation:pulse 1.6s ease-out infinite}
     @keyframes pulse{0%{opacity:.85;transform:scale(1)}100%{opacity:0;transform:scale(1.14)}}
+    .shield{position:fixed;pointer-events:auto;cursor:progress;background:transparent}
+    .card.still{animation:none}
+    .card.still button:disabled{opacity:1}
     .mark{position:fixed;border:2px dashed #2563eb;border-radius:8px;background:rgba(37,99,235,.07);pointer-events:none}
     .mark span{position:absolute;left:-2px;top:-21px;max-width:260px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
       background:#2563eb;color:#fff;font-size:11px;font-weight:600;line-height:19px;padding:0 7px;border-radius:5px 5px 0 0}
@@ -1496,6 +1571,8 @@
     guide = null;
     cancelAnimationFrame(g.raf);
     clearInterval(g.timer);
+    clearTimeout(g.saving);
+    clearTimeout(g.unsaved);
     for (const [type, fn] of g.listeners) window.removeEventListener(type, fn, true);
     g.host.remove();
     return { cleared: true };
@@ -1529,6 +1606,19 @@
     return { pasted: true };
   }
 
+  // The picture of the step is taken once the highlight is drawn and in place.
+  async function guideReady(p) {
+    if (guide?.id === p.id) guide.hush();
+    for (let i = 0; i < 2; i++) await new Promise((r) => { const t = setTimeout(r, 120); requestAnimationFrame(() => { clearTimeout(t); r(); }); });
+    return { ready: !!guide && guide.id === p.id && !guide.ended && guide.el.isConnected && visible(guide.el) };
+  }
+  // The picture is saved: now the user can use the element.
+  function guideUnlock(p) {
+    if (!guide || guide.id !== p.id) return { unlocked: false };
+    guide.unlock();
+    return { unlocked: true };
+  }
+
   function guideShow(p) {
     guideClear();
     const el = need(resolve(p), p);
@@ -1560,7 +1650,7 @@
     }).filter((x) => x.el);
 
     // the card
-    const card = mk('div', 'card');
+    const card = mk('div', `card${p.locked ? ' still' : ''}`);
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-label', `Claude: ${p.title}`);
     const top = mk('div', 'top');
@@ -1625,14 +1715,44 @@
     if (!p.text) foot.append(note);
     foot.append(stop);
     card.append(foot);
-    root.append(style, ring, svg, ...marks.map((x) => x.m), card);
+    // Until the picture of this step is saved, the element takes no click or key.
+    const shield = p.locked ? mk('div', 'shield') : null;
+    root.append(style, ring, svg, ...marks.map((x) => x.m), ...(shield ? [shield] : []), card);
     document.documentElement.appendChild(host);
 
     guide = {
       id: p.id, el, spec: p.spec || null, host, text: p.text, submit: p.submit, ended: false,
-      side: null, drag: null, lostSince: 0, listeners: [], raf: 0, timer: 0,
+      side: null, drag: null, lostSince: 0, listeners: [], raf: 0, timer: 0, locked: !!p.locked, unlock() {}, hush() {},
     };
     const g = guide;
+    if (shield) {
+      g.shield = shield;
+      const stopIt = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
+      const USE = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu', 'touchstart', 'touchend', 'keydown', 'keypress', 'keyup', 'beforeinput', 'paste', 'drop'];
+      for (const t of USE) shield.addEventListener(t, stopIt, { passive: false });
+      const block = (e) => {
+        if (!g.locked || guide !== g || !e.isTrusted) return;
+        const path = e.composedPath();
+        const a = path.includes(host) ? null : deepActiveElement();
+        if (path.includes(g.el) || (/^(key|beforeinput|paste)/.test(e.type) && a && composedContains(g.el, a))) stopIt(e);
+      };
+      for (const t of USE) { window.addEventListener(t, block, { capture: true, passive: false }); g.listeners.push([t, block]); }
+      const buttons = [...card.querySelectorAll('button')].filter((b) => b !== stop);
+      for (const b of buttons) b.disabled = true;
+      g.saving = setTimeout(() => { if (g.locked) say('Saving a picture of this step…'); }, 900);
+      // nobody saved it (the agent's program ended): never leave a dead element behind
+      g.unsaved = setTimeout(() => { if (g.locked && guide === g) { guideSend('unsaved'); guideClear(); } }, 45_000);
+      g.hush = () => { clearTimeout(g.saving); say(''); }; // not in the picture
+      g.unlock = () => {
+        if (!g.locked) return;
+        g.locked = false;
+        clearTimeout(g.saving);
+        clearTimeout(g.unsaved);
+        shield.remove();
+        for (const b of buttons) b.disabled = false;
+        say('');
+      };
+    }
 
     // dragging the card by its top line
     top.addEventListener('pointerdown', (e) => {
@@ -1651,7 +1771,7 @@
     //   changed  - the element's value changed (picklist, checkbox, a field without text on the card)
     // (pasted, navigated and gone come from Paste & search, the worker and the timer below)
     const inside = (x, y) => { const r = g.el.getBoundingClientRect(); return x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4; };
-    const mine = (e) => e.isTrusted && guide === g && !g.ended && !g.pasting && !e.composedPath().includes(host);
+    const mine = (e) => e.isTrusted && guide === g && !g.ended && !g.locked && !g.pasting && !e.composedPath().includes(host);
     const inEl = (e) => e.composedPath().includes(g.el) || (() => { const a = deepActiveElement(); return !!a && composedContains(g.el, a); })();
     const end = (type) => { guideSend(type); ring.style.opacity = '0'; finish(250); };
     const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -1677,7 +1797,9 @@
     for (const [t, fn] of [['pointerdown', onDown], ['keydown', onKey], ['input', onInput], ['change', onChange]]) { window.addEventListener(t, fn, true); g.listeners.push([t, fn]); }
 
     // keep the element in sight: Lightning re-renders, so find it again when it goes
-    if (!inView(el)) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+    // (at once when a picture is taken of it; in a frame, the frame may be out of sight too)
+    if (!inView(el)) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: p.locked ? 'instant' : 'smooth' });
+    else if (window !== window.top) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     g.timer = setInterval(() => {
       if (guide !== g || g.ended) return;
       if (g.el.isConnected && visible(g.el)) { g.lostSince = 0; return; }
@@ -1709,7 +1831,8 @@
     const pad = 6;
     const T = { l: r.left - pad, t: r.top - pad, w: r.width + pad * 2, h: r.height + pad * 2 };
     ring.style.display = live ? '' : 'none';
-    Object.assign(ring.style, { left: `${T.l}px`, top: `${T.t}px`, width: `${T.w}px`, height: `${T.h}px` });
+    for (const x of [ring, g.locked && g.shield]) if (x) Object.assign(x.style, { left: `${T.l}px`, top: `${T.t}px`, width: `${T.w}px`, height: `${T.h}px` });
+    if (g.shield) g.shield.style.display = ring.style.display;
     for (const x of marks) {
       const q = x.el.getBoundingClientRect();
       const show = x.el.isConnected && q.width > 0;
@@ -1783,6 +1906,8 @@
     unmarkup: () => unmarkup(),
     guideShow: (p) => guideShow(p),
     guideClear: () => guideClear(),
+    guideReady: (p) => guideReady(p),
+    guideUnlock: (p) => guideUnlock(p),
     guidePasteDom: () => guidePasteDom(),
     rect: (p) => rectOf(resolve(p)),
     snapshot: (p) => snapshot(p),
@@ -1795,7 +1920,8 @@
     select: (p) => { const el = need(resolve(p), p); return { ...describe(el, p.prefix), selected: selectOption(el, p.values) }; },
     value: (p) => { const el = need(resolve(p), p); return { ...describe(el, p.prefix), value: valueOf(el) }; },
     text: (p) => {
-      const el = (p.ref != null || p.selector || p.text) ? need(resolve(p), p) : document.body;
+      const el = (p.ref != null || p.selector || p.text) ? need(resolve(p), p) : p.scope ? scopeRoots(p.scope)[0] : document.body;
+      if (!el) throw new Error(`nothing to read in scope "${p.scope}"`);
       return { url: location.href, title: document.title, text: deepText(el, p.maxChars || 20000) };
     },
     alerts: () => alerts(),
@@ -1803,7 +1929,7 @@
     dismissAlerts: () => dismissAlerts(),
     textFreshness: (p) => textFreshness(p),
     findField: (p) => findField(p),
-    listOptions: (p) => listOptions(need(resolve(p), p), p.prefix || ''),
+    listOptions: (p) => listOptions(need(resolve(p), p), p.prefix || '', p.strict),
     dualState: (p) => dualState(need(resolve(p), p), p.prefix || ''),
     headerActions: (p) => headerActions(p.prefix || ''),
     searchResults: (p) => searchResults(p.prefix || ''),
@@ -1847,6 +1973,8 @@
       return deepQueryAll('[role=option], [role=menuitem], [role=menuitemradio]').some((o) => visible(o) && clean(o.innerText || o.textContent, 500).toLowerCase().includes(want));
     },
     modalState: () => modalState(),
+    whenQuiet: (p) => whenQuiet(p),
+    busy: () => deepQueryAll('lightning-spinner, .slds-spinner', { body: document.body }).some(visible),
     scrollStep: (p) => scrollStep(p),
     optionState: (p) => {
       const el = elForRef(p.ref);

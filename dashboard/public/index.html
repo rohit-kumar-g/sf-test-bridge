@@ -4,14 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Test Evidence</title>
+<script src="theme.js"></script>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="top">
   <a href="#/" class="brand">Test Evidence</a>
-  <a href="#/plans" class="navlink">Plans</a>
+  <a href="#/" class="navlink" data-nav="runs">Runs</a>
+  <a href="#/guided" class="navlink" data-nav="guided">Guided</a>
+  <a href="#/plans" class="navlink" data-nav="plans">Plans</a>
+  <a href="#/performance" class="navlink" data-nav="performance">Performance</a>
   <nav id="crumbs" class="crumbs"></nav>
   <span id="root" class="root"></span>
+  <a href="#/settings" class="gear" data-nav="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.8-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0-1.17-2.8H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.8l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 2.8-1.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0 1.17 2.8H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></a>
 </header>
 <main id="app" class="app"><p class="muted">Loading…</p></main>
 <div id="lightbox" class="lightbox" hidden>
@@ -20,6 +25,8 @@
   <figure><img alt=""><figcaption></figcaption></figure>
   <button class="lb-next" aria-label="Next">›</button>
 </div>
+<dialog id="ask"><h2></h2><p></p><div class="actions"><button class="btn no">Cancel</button><button class="btn danger yes"></button></div></dialog>
+<div id="toast" role="status" hidden></div>
 <script src="app.js"></script>
 </body>
 </html>

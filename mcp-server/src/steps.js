@@ -28,6 +28,7 @@
 // alert (step option allowStale: true accepts it).
 
 import { EvidenceRun, EVIDENCE_MODE, shown as shownPath } from './evidence.js';
+import { timed } from './notes.js';
 
 const shown = (c) => shownPath(c, '');
 
@@ -106,16 +107,19 @@ function summarize(action, r) {
       parts.push(`"${short(r.text, r.__max || 600)}"`);
       break;
     case 'options':
-      parts.push(`${r.field}: ${(r.options || []).map((o) => o.name).slice(0, 20).join(' | ') || '(none)'}`);
+      parts.push(optionsText(r).replace(/\n/g, '; '));
       break;
     default:
       for (const k of ['pressed', 'typedInto', 'handled', 'value']) if (r[k] != null) parts.push(`${k}: ${short(JSON.stringify(r[k]), 80)}`);
   }
+  if (r.saved) parts.push(`server saved ${r.saved.object} ${r.saved.id}`);
+  if (r.windowNote) parts.push(r.windowNote);
   if (r.alerts?.length) parts.push(`alerts: ${r.alerts.map((a) => `"${short(a, 140)}"`).join(', ')}`);
   if (r.staleAlerts?.length) parts.push(`old alerts ignored: ${r.staleAlerts.length}`);
   if (r.openModal) parts.push(`modal: ${r.openModal}`);
   if (r.dialog) parts.push(`JS dialog: ${r.dialog.type}`);
   if (r.failedRequests?.length) parts.push(`${r.failedRequests.length} failed request(s)`);
+  if (r.debugger) parts.push(r.debugger);
   return parts.filter(Boolean).join(' | ');
 }
 
@@ -135,8 +139,21 @@ function openEvidence(evidence, steps) {
 // Keys only the server sets (e.g. __plan, which lets a planned step run in plan
 // mode): never taken from a caller's step.
 const stripInternal = (o) => Object.fromEntries(Object.entries(o || {}).filter(([k]) => !k.startsWith('__')));
+// What the step after a page load needs on that page, so the load can end as
+// soon as it is there (extension: nextReady). null: wait for the whole page.
+function nextNeeds(s) {
+  if (!s || s.ref || s.tabId != null) return null;
+  if (s.action === 'wait_for') return s.text || s.selector ? { wait: true } : null;
+  if (s.action === 'fill') { const f = s.fields?.[0] || s; return f.label ? { label: f.label, scope: s.scope, frame: s.frame } : s.submit ? { text: s.submit, scope: s.scope, frame: s.frame } : null; }
+  if (s.action === 'record_action') return { header: true };
+  if (s.action === 'click' && (s.text || s.selector)) return Object.fromEntries(['text', 'selector', 'exact', 'role', 'scope', 'within', 'index', 'frame'].filter((k) => s[k] != null).map((k) => [k, s[k]]));
+  return null;
+}
+// The step never reached a page: nothing to keep as evidence.
+const NO_TAB_ERROR = /no controlled tab|has no tab yet/i;
+const NOTHING_DONE = /no controlled tab|has no tab yet|extension is not connected/i;
 // Step fields that belong to the plan / report, not to the browser command.
-const STEP_META = ['action', 'expect', 'name', 'evidence', 'expected', 'save'];
+const STEP_META = ['action', 'expect', 'name', 'evidence', 'expected', 'save', 'stepTitle'];
 
 // request(method, params, timeoutMs) -> result; log(stepAction, params, ok, resultOrMessage)
 // Options used by the plan runner (plans.js), not by the browser_steps tool:
@@ -150,17 +167,34 @@ const STEP_META = ['action', 'expect', 'name', 'evidence', 'expected', 'save'];
 //                     timeout, page not answering), run it once more after 2 s;
 //                     a wrong result (an expectation not met) is never retried
 //   continueOnFail    run the remaining steps after a failure (cleanup)
+// Dropdown values as text: "Rating: --None-- (selected) | Hot | Warm". References only while the dropdown is open.
+export function optionsText(r) {
+  const one = (f) => `${f.label || f.field}: ${f.error ? `NOT READ (${f.error})` : (f.options || []).map((o) => `${o.name}${f.open && o.ref ? ` [${o.ref}]` : ''}${o.selected ? ' (selected)' : ''}`).join(' | ') || '(no options shown)'}${f.open ? ' (dropdown still open)' : ''}`;
+  return (r.fields || [r]).map(one).join('\n');
+}
 export async function runSteps(request, { steps, tabId, evidence, evidenceCase, evidenceMode, finishCase = true, prepare, after, stepInfo, retryActionErrors = false, continueOnFail = false } = {}, log = () => {}) {
   if (!Array.isArray(steps) || !steps.length) throw new Error('steps must be a non-empty array of {action, ...}');
   steps = steps.map(stripInternal);
   const lines = [];
   const t0 = Date.now();
   let failedAt = null;
-  const ev = evidenceCase ? { mode: String(evidenceMode || EVIDENCE_MODE).toLowerCase(), case: evidenceCase } : openEvidence(evidence, steps);
+  // our own case is created by the first step worth recording, never before
+  let ev = evidenceCase ? { mode: String(evidenceMode || EVIDENCE_MODE).toLowerCase(), case: evidenceCase } : null;
   let shots = 0;
   let retries = 0;
+  // where the case began, so it can be replayed as a plan (plans.js fromRun)
+  let startUrl = null;
+  if (!evidenceCase && evidence !== false && steps[0].action !== 'navigate') {
+    const tabs = await request('tabs', {}, 10_000).catch(() => null);
+    const st = Array.isArray(tabs) && tabs.length > 1 && tabId == null ? await request('status', { __waitMs: 0 }, 10_000).catch(() => null) : null;
+    if (Array.isArray(tabs)) startUrl = (tabs.find((t) => t.tabId === (tabId ?? st?.lastTabId)) || (tabs.length === 1 ? tabs[0] : null))?.url || null;
+  }
   // Store one step (and its screenshots) in the evidence case.
   const record = async (i, stepName, action, ok, secs, line, extra) => {
+    if (!ev && !(!ok && NOTHING_DONE.test(extra.error || ''))) {
+      ev = openEvidence(evidence, steps);
+      if (ev) { ev.case.t0 = t0; ev.case.data.startedAt = new Date(t0).toISOString(); if (startUrl) ev.case.data.startUrl = startUrl; } // the case began with the call
+    }
     if (!ev) return;
     const st = steps[i];
     // off (plan runs only): the steps are recorded, without screenshots
@@ -171,6 +205,7 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
     const sn = ev.case.data.steps.length + 1; // a plan case also holds its cleanup steps
     let shot = null;
     let detail = null;
+    const c0 = Date.now();
     if (want) {
       shot = await ev.case.capture(request, { n: sn, status: ok ? 'pass' : 'fail', caption, tabId: tab });
       if (!ok) detail = await ev.case.capture(request, { n: sn, status: 'fail', caption: `${caption} (first error in view)`, detail: true, tabId: tab });
@@ -180,9 +215,9 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
     ev.case.addStep({
       n: sn, name: stepName || '', action, status: ok ? 'passed' : 'failed', durationMs: Math.round(Number(secs) * 1000),
       line, params: Object.fromEntries(Object.entries(st).filter(([k]) => !STEP_META.includes(k) && k !== 'tabId')),
-      expect: st.expect, ...(stepInfo ? stepInfo(i) : {}), ...extra,
+      expect: st.expect, ...(st.stepTitle ? { stepTitle: st.stepTitle } : {}), ...(stepInfo ? stepInfo(i) : {}), ...extra,
       screenshot: shot?.file || null, detail: detail?.file || null, url: shot?.url || null,
-      marked: shot?.marked || null, captureError: shot?.error || null,
+      marked: shot?.marked || null, captureError: shot?.error || null, ...(want ? { captureMs: Date.now() - c0 } : {}),
     });
   };
   for (let i = 0; i < steps.length; i++) {
@@ -195,7 +230,7 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
         break;
       }
     }
-    const { action, expect = {}, evidence: _ev, expected: _x, save: _s, ...params } = steps[i];
+    const { action, expect = {}, evidence: _ev, expected: _x, save: _s, stepTitle: _t, ...params } = steps[i];
     const n = `#${i + 1}`;
     const def = ACTIONS[action];
     if (!def) {
@@ -213,6 +248,10 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
     // browser_path has its own `action` (read/select/mark/editKeyFields): in a
     // step it is given as `do`, because `action` names the step type.
     if (action === 'path' && params.do) { params.action = params.do; delete params.do; }
+    if (action === 'navigate' && !steps[i].expect) {
+      const next = nextNeeds(steps[i + 1]);
+      if (next) params.__next = next;
+    }
     const timeoutMs = typeof def.timeoutMs === 'function' ? def.timeoutMs(params) : def.timeoutMs;
     const s0 = Date.now();
     const dismissOpt = params.dismissAlerts;
@@ -232,16 +271,22 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
     let err = null;
     let firstError = null;
     for (let attempt = 0; ; attempt++) {
+      const a0 = Date.now();
       try {
-        r = await request(def.method, params, timeoutMs);
-        log(action, params, true, r);
+        r = await request(def.method, params, timeoutMs).catch((e) => {
+          // no tab yet: the first step opens one
+          if (action !== 'navigate' || !params.url || params.tabId != null || !NO_TAB_ERROR.test(e.message)) throw e;
+          return request('open', { url: params.url, where: params.where, __next: params.__next }, 90_000);
+        });
+        log(action, params, true, r, Date.now() - a0);
         err = null;
       } catch (e) {
         err = e.message;
-        log(action, params, false, err);
+        log(action, params, false, err, Date.now() - a0);
       }
       // one retry when the command could not act (not for refusals or wrong results)
-      if (!err || !retryActionErrors || attempt || expect.error || !RETRYABLE.test(err)) break;
+      // never repeat an action Salesforce may still be working on (a second Save)
+      if (!err || !retryActionErrors || attempt || expect.error || !RETRYABLE.test(err) || /still busy after/.test(err)) break;
       firstError = err;
       retries++;
       await new Promise((res) => setTimeout(res, 2000));
@@ -272,7 +317,7 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
       if (oc && /error shown|still open|still editing|no change/.test(oc) && !expect.outcome && !expect.fieldError) problems.push(`outcome: ${oc}${r.alerts?.length ? ` (${r.alerts.map((a) => short(a, 120)).join(' / ')})` : ''}`);
     }
     if (!err || expect.error) {
-      if (expect.toast && !has(msgs.join(' \n '), expect.toast) && !(allowStale && has(stale.join(' \n '), expect.toast))) problems.push(`expected toast "${expect.toast}"${staleNote(expect.toast) || `; alerts: ${(r?.alerts || []).map((a) => short(a, 100)).join(' / ') || 'none'}`}`);
+      if (expect.toast && !has(msgs.join(' \n '), expect.toast) && !(allowStale && has(stale.join(' \n '), expect.toast))) problems.push(`expected toast "${expect.toast}"${staleNote(expect.toast) || `; alerts: ${(r?.alerts || []).map((a) => short(a, 100)).join(' / ') || 'none'}`}${r?.saved ? ` (the toast was not seen, but the server confirms the save: ${r.saved.object} ${r.saved.id})` : ''}`);
       if (expect.fieldError && !has(fieldErrorsOf(r).join(' \n '), expect.fieldError)) problems.push(`expected field error "${expect.fieldError}"; got: ${fieldErrorsOf(r).map((a) => short(a, 100)).join(' / ') || 'none'}`);
       if (expect.outcome && !has(`${r?.outcome || ''} ${r?.submitted?.outcome || ''}`, expect.outcome)) problems.push(`expected outcome "${expect.outcome}", got "${r?.submitted?.outcome || r?.outcome || 'none'}"`);
       if (expect.current && !has(r?.current, expect.current)) problems.push(`expected current stage "${expect.current}", got "${r?.current}"`);
@@ -283,21 +328,23 @@ export async function runSteps(request, { steps, tabId, evidence, evidenceCase, 
       }
       if (expect.text) {
         if (!(action === 'get_text' && has(r?.text, expect.text))) {
-          const res = await request('waitFor', { tabId: params.tabId, text: expect.text, allowStale, timeoutMs: expect.timeoutMs ?? 5000 }, (expect.timeoutMs ?? 5000) + 15_000).then(() => null, (e) => e.message || 'not found');
+          const res = await timed('waiting for the expected result', request('waitFor', { tabId: params.tabId, text: expect.text, allowStale, timeoutMs: expect.timeoutMs ?? 5000 }, (expect.timeoutMs ?? 5000) + 15_000)).then(() => null, (e) => e.message || 'not found');
           if (res) problems.push(`expected text "${expect.text}" on the page${/old alert/.test(res) ? ' (found only in an old alert left from an earlier action)' : ''}`);
         }
       }
       if (expect.textGone) {
-        const ok = await request('waitFor', { tabId: params.tabId, textGone: expect.textGone, timeoutMs: expect.timeoutMs ?? 5000 }, (expect.timeoutMs ?? 5000) + 15_000).then(() => true, () => false);
+        const ok = await timed('waiting for the expected result', request('waitFor', { tabId: params.tabId, textGone: expect.textGone, timeoutMs: expect.timeoutMs ?? 5000 }, (expect.timeoutMs ?? 5000) + 15_000)).then(() => true, () => false);
         if (!ok) problems.push(`expected text "${expect.textGone}" to be gone`);
       }
     }
     const secsN = ((Date.now() - s0) / 1000).toFixed(1);
     const secs = `${secsN}s`;
     const summary = err ? (expect.error ? `failed as expected: ${short(err, 300)}` : '') : summarize(action, r);
-    const body = [dismissed ? `closed ${dismissed} old alert(s) first` : '', summary, errorSource ? `error from: ${errorSource}` : ''].filter(Boolean).join(' | ');
+    const unchecked = net && !net.captured ? `server reply not checked (${net.note || 'the debugger is not attached'})` : '';
+    const body = [dismissed ? `closed ${dismissed} old alert(s) first` : '', summary, errorSource ? `error from: ${errorSource}` : '', unchecked].filter(Boolean).join(' | ');
     const extra = {
       error: problems.length ? problems.join('; ') : null, alerts: r?.alerts || [], result: body || null,
+      ...(r?.saved ? { saved: r.saved } : {}),
       ...(stale.length ? { staleAlerts: stale } : {}),
       ...(r?.reusedAlerts?.length ? { reusedAlerts: r.reusedAlerts } : {}),
       ...(server?.errors?.length ? { serverErrors: server.errors } : {}),

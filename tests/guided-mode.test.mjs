@@ -69,6 +69,8 @@ for (const r of READS) ok(ALLOWED.has(r), `"${r}" in the read list is a reviewed
 // the worker checks the gate before choosing a tab, and for close once the tab is known
 ok(/isGuided\(lane0\) && method !== 'close'[\s\S]{0,200}GuidedMode\.guidedGate/.test(bg), 'background.js gates guided sessions before anything else');
 ok(/openedByClaude: S\.controlled\[tabId\] === 'claude'/.test(bg), 'background.js passes who opened the tab for close');
+ok((bg.match(/removeTab\([^)]*, \{ discard: !isGuided\(/g) || []).length === 2, 'guided: closing a tab or ending the session keeps what the user typed');
+ok((bg.match(/chrome\.tabs\.remove\(tabId\)/g) || []).length === 1 && !/chrome\.tabs\.remove\((t|tab\.id)\)/.test(bg), 'every close goes through removeTab, which answers "Leave site?"');
 // only the user turns guided mode off
 ok(/isGuided\(lane\) && m\.mode !== 'guided'[\s\S]{0,80}throw new GuidedOnly/.test(bg), 'setMode refuses an agent leaving guided mode');
 ok(/S\.guidedKeep\[laneId\] = lane\.mode/.test(bg) && /if \(S\.guidedKeep\[id\]\)/.test(bg), 'ending the session does not end guided mode');
@@ -122,8 +124,8 @@ const idx = fs.readFileSync(new URL('../mcp-server/src/index.js', import.meta.ur
 ok(/name: 'browser_highlight'/.test(idx) && /bridge\.request\('highlight'/.test(idx), 'browser_highlight tool offered');
 ok(/enum: \['plan', 'explore', 'guided'\]/.test(idx), 'browser_plan action=mode accepts guided');
 ok(/mode === 'guided' && \(a\.steps \|\| \[\]\)\.some/.test(idx), 'browser_steps refuses acting steps in guided mode');
-const charter = fs.readFileSync(new URL('../mcp-server/src/charter.default.md', import.meta.url), 'utf8');
-ok(/## 8\. Guided mode/.test(charter) && /Only the user can turn it off/.test(charter), 'the default instructions explain guided mode');
+const charter = fs.readFileSync(new URL('../mcp-server/src/instructions/guided.md', import.meta.url), 'utf8');
+ok(/# Guided mode/.test(charter) && /Only the user can turn it off/.test(charter), 'the default instructions explain guided mode');
 const content = fs.readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8');
 ok((content.match(/if \(!e\.isTrusted/g) || []).length >= 4, 'every card button (Copy, Paste & search, Stop, drag) checks isTrusted');
 ok(/const mine = \(e\) => e\.isTrusted/.test(content) && (content.match(/if \(!mine\(e\)/g) || []).length === 4, 'all four step listeners take only real user events (isTrusted)');

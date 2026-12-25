@@ -32,8 +32,8 @@ const tracked = new Set(run('git ls-files').split('\n').filter(Boolean));
 const untracked = packed.filter((f) => f !== 'package.json' && !tracked.has(f));
 if (untracked.length) problems.push(`not tracked by git, would be published: ${untracked.join(', ')}`);
 
-const needed = ['package.json', 'README.md', 'LICENSE', 'mcp-server/package.json', 'mcp-server/src/bin.js', 'mcp-server/src/index.js',
-  'mcp-server/src/charter.default.md', 'extension/manifest.json', 'extension/sitepolicy.js', 'extension/planmode.js', 'mcp-server/src/plans.js', 'mcp-server/src/dashboard.js', 'dashboard/server.js'];
+const needed = ['package.json', 'README.md', 'LICENSE', 'mcp-server/package.json', 'mcp-server/src/bin.js', 'mcp-server/src/index.js', 'mcp-server/src/tools.json',
+  ...['core', 'sf', 'plan', 'guided', 'free'].map((n) => `mcp-server/src/instructions/${n}.md`), 'extension/manifest.json', 'extension/sitepolicy.js', 'extension/planmode.js', 'extension/foreignframes.js', 'mcp-server/src/plans.js', 'mcp-server/src/dashboard.js', 'dashboard/server.js'];
 for (const f of needed) if (!packed.includes(f)) problems.push(`missing from the package: ${f}`);
 const forbidden = /^(tests|runs|logs|evidence|prompts|salesforce|scripts|tools|\.github|\.claude|\.vscode)\/|^mcp-server\/(logs|node_modules)\/|\.log$/;
 const leaked = packed.filter((f) => forbidden.test(f));

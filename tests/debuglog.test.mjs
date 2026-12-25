@@ -17,6 +17,9 @@ process.env.FAKE_SF_STATE = path.join(tmp, 'fake.json');
 process.env.BROWSER_BRIDGE_DEBUGLOG_STATE = path.join(tmp, 'debuglog.json');
 process.env.BROWSER_BRIDGE_ACTION_LOG = 'off';
 process.env.BROWSER_BRIDGE_LOG_CACHE = 'off'; // the fake CLI reuses log ids after a reset
+// the 2 s pauses while it waits for a log: same number of tries, no real waiting
+const realTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...r) => realTimeout(fn, ms === 2000 ? 5 : ms, ...r);
 const dl = await import('../mcp-server/src/debuglog.js');
 const { analyzeLog, rootCause, mask } = await import('../mcp-server/src/apexlog.js');
 const fake = () => (fs.existsSync(process.env.FAKE_SF_STATE) ? JSON.parse(fs.readFileSync(process.env.FAKE_SF_STATE, 'utf8')) : { records: {}, logs: [], calls: [] });

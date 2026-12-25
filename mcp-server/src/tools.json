@@ -1,0 +1,202 @@
+[
+ {
+  "name": "browser_tool_help",
+  "short": "Full usage and parameter notes of tools, by name. Call before first use of a complex tool.",
+  "full": "Returns the full description and parameter notes of the named tools."
+ },
+ {
+  "name": "browser_status",
+  "short": "Bridge status: connected browser, sessions, tabs, site lists, switch browser.",
+  "full": "Show bridge status: which browser(s) are connected, hub role, this session and the other Claude sessions using the browser, this session's tabs, site lists. Pass use=<extension id> to switch between several connected browsers."
+ },
+ {
+  "name": "browser_guide",
+  "short": "REQUIRED FIRST: user instructions, rules, mode, state. Again after a mode change.",
+  "full": "REQUIRED FIRST, once per session: the instructions for using SF Test Bridge (purpose, your role, rules, when to stop and ask, playbook), written by the user who installed it, for the current mode, plus the current state. Every other browser tool is refused until this has been read, and again after the mode or the instructions change."
+ },
+ {
+  "name": "browser_brief",
+  "short": "Record agreed brief (org, target, expected, read-only/write). Needed before any write.",
+  "full": "Record the brief agreed with the user (instructions, Intake). Required before any command that changes data or the page (fill, typing, Save/Delete/Next clicks, record actions, Path moves, upload, evaluate, accepting dialogs); reading needs no brief. With a brief, this session stays in that org. Call again to change it (e.g. the user now allows writes)."
+ },
+ {
+  "name": "browser_org_info",
+  "short": "Org setup metadata: objects, fields, API names, picklist values, record types, layout. Read-only.",
+  "full": "The org's setup as the logged-in user sees it, read with their own browser login (UI API; read-only; no brief needed; does not use the org's API limit): an object's fields (type, required, editable, formula, dependent picklists, lookups, help text), picklist values per record type, the edit layout (sections, required and read-only fields) and record types. Without object: the list of objects. Needs the user's permission for that org (extension popup); cached for 1 hour. Answers follow the user's own access: \"cannot\" means this user can't see it."
+ },
+ {
+  "name": "sf_verify_change",
+  "short": "Verify git diff / deploy in org: fields, validation rules, flows, triggers, LWC; lists tests to run.",
+  "full": "Check what the developer just changed, in the real org. Reads the git diff of the Salesforce DX project (uncommitted + untracked by default, or since a ref, or a given file list), works out each changed component (fields, validation rules, flows, triggers, LWC, quick actions, layouts, Paths, permission sets) and: checks it against the org's setup (deployed? same type, picklist values, required, on the edit layout; handles the org's namespace), runs read-only UI checks (changed fields on the New form, picklist options), and lists the behaviour tests that need test data (validation rules, flows, triggers, LWC, actions) with how to run them. Read-only: run the behaviour tests yourself with browser_steps after agreeing a write brief. Returns a report you can show the user."
+ },
+ {
+  "name": "sf_project_info",
+  "short": "Local DX project source: objects, fields, rules, flows, triggers, LWC, layouts, permission sets.",
+  "full": "What the developer built, read from the local Salesforce DX project (no org access): objects with their fields (types, picklist values and dependencies, lookups, formulas), validation rules (condition and message), flows (record-triggered: object, when, entry criteria; screens), Apex triggers, LWC and where they are used, Lightning pages, layouts, permission sets, quick actions, Paths. Pass object for one object in detail. Use it to plan what to test."
+ },
+ {
+  "name": "browser_doctor",
+  "short": "Troubleshoot setup: connection, versions, pause, site lists, CLI.",
+  "full": "Check the setup and say what to fix: extension connected, versions match, not paused, site lists, window width, the instructions file, Salesforce CLI (optional). Read-only."
+ },
+ {
+  "name": "browser_reload_extension",
+  "short": "Reload the browser extension after its code changed.",
+  "full": "Reload the browser extension from disk (after its code changed). Waits until it reconnects. Refused while another Claude session is running a command, unless force is true (a reload stops every command in flight)."
+ },
+ {
+  "name": "browser_window",
+  "short": "Window size, maximize, zoom (narrow layout hides Salesforce actions).",
+  "full": "Resize or maximize the window of a controlled tab and/or zoom the tab. Use a wider window to make Salesforce show more actions/columns, zoom out to fit more content. Zoom applies to that tab only. With no arguments it returns the current size, zoom and viewport."
+ },
+ {
+  "name": "browser_open",
+  "short": "Open URL in a new tab (existing logins).",
+  "full": "Open a URL in a new tab in the user's real browser profile (existing logins/SSO sessions apply). The tab goes into a \"Claude\" tab group (by default in a separate Claude window) and becomes the current tab. Returns tabId, title, url, alerts, open modal."
+ },
+ {
+  "name": "browser_tabs",
+  "short": "List tabs.",
+  "full": "List this session's tabs, and tabs the user shared that no session has claimed yet (all=true also lists other sessions' tabs and the user's other tabs, which this session cannot act on)."
+ },
+ {
+  "name": "browser_navigate",
+  "short": "Go to URL, back, forward, reload.",
+  "full": "Navigate a controlled tab to a URL, or go back/forward/reload. Waits for load and network idle. If the page has unsaved changes and asks \"Leave site?\" (beforeunload), by default it stays on the page and returns that message at once."
+ },
+ {
+  "name": "browser_hard_reload",
+  "short": "Clear domain cache and reload: stale page after deploy.",
+  "full": "Hard reload a controlled tab with a clean cache for its domain: clears the browser's cached files, Cache Storage and service workers and IndexedDB (where Lightning keeps component data) for the tab's origin only, then reloads bypassing the cache. Use after a deploy when the page still shows the old version. Cookies and local storage are kept, so the login stays. Waits for load and network idle."
+ },
+ {
+  "name": "browser_end_session",
+  "short": "Finish: save the results table, release or close tabs.",
+  "full": "Call when this session's browser work is done, with results: one row per check, {check, result: pass | fail | not checked, saw: the fact seen, or why not checked}. They are saved with the evidence and shown first in the dashboard; judge the behaviour, not your own steps (a wrong expectation of yours is no fail). Then it stops the session's commands, releases its tabs (they stay open for the user, ungrouped) or closes them, and ends its lane. Happens automatically when the session exits or stays idle. closeTabs overrides the user's setting in the extension popup."
+ },
+ {
+  "name": "browser_close",
+  "short": "Close a tab.",
+  "full": "Close a tab Claude controls."
+ },
+ {
+  "name": "browser_snapshot",
+  "short": "Read page as text with element refs: buttons, links, inputs, alerts, dialogs, LWC, iframes.",
+  "full": "Text snapshot of the page: interactive elements with refs (e.g. [ref=e12]), headings, alerts and dialogs, across shadow DOM (LWC) and iframes. Use refs with the other tools. mode=full also includes visible text (record field values, table cells). Refs are stable while the element lives; re-snapshot after big re-renders. maxChars defaults to 20000; raise it if the result says elements were omitted."
+ },
+ {
+  "name": "browser_highlight",
+  "short": "Guided mode: point user to element with card, paste text, wait for their click or input.",
+  "full": "Show the user where to act, on the page itself: a highlight around the element, an arrow from a card with what to do (title) and why (reason), and optional text to type or search (paste) with Copy and Paste & search buttons the user clicks. The user decides: they do the step themselves (the page tells you when: no button to press) or press Stop. This is how guided mode works (the user does every click; you only read and point), and it works in every mode. Find the element by ref, text, selector or jsPath (also through frames and shadow DOM). waitMs waits for the user's answer: clicked | pasted | entered | typed | changed (the step is done: go on), navigated | gone (read the page again), stopped (stop and ask the user), waiting (no answer yet). action=wait waits again; action=clear removes the highlight."
+ },
+ {
+  "name": "browser_click",
+  "short": "Click button, link, tab, menu item by ref, text or selector.",
+  "full": "Click an element by ref, text/label or selector, using a real (trusted) mouse click at its position, with a DOM click fallback. Text targets search the topmost open modal (LWC / Flow / quick action) first, then the page. Returns the page state afterwards: url, alerts/toasts, open modal, new console errors and failed requests."
+ },
+ {
+  "name": "browser_fill",
+  "short": "Fill form fields by label: text, date, picklist, lookup, checkbox, radio; then Save/Next.",
+  "full": "Fill form fields by their visible LABEL. Works for Salesforce record create/edit forms, LWC quick-action modals and Flow screens (modal or full page). Handles text, textarea, number, date/time pickers, checkbox/toggle, radio groups, checkbox groups, dual listboxes (multi-select picklists), native <select>, Lightning picklists (lightning-combobox: opens it and clicks the option) and lookups (types, waits for results, picks the matching record; clears an existing value first). Optionally clicks a submit button (e.g. \"Save\", \"Next\", \"Finish\") afterwards. Searches the topmost modal first."
+ },
+ {
+  "name": "browser_record_action",
+  "short": "Record page action: Edit, Delete, Clone, Change Owner, quick action.",
+  "full": "Click a Salesforce record action button by label (e.g. \"Edit\", \"Clone\", \"Delete\", \"Change Owner\", a custom quick action). Looks in the record highlights panel, then opens the \"Show more actions\" overflow menu if needed. Waits for the action modal and reports it (openModal)."
+ },
+ {
+  "name": "browser_path",
+  "short": "Salesforce Path / stage bar: read stages, key fields, move or mark stage.",
+  "full": "Salesforce Path on a record page. action \"read\" (default): stages as complete/current/incomplete, time in stage, key fields (label: value) and guidance; stage = show that stage's key fields and guidance. \"select\": click a stage. \"mark\": optionally select stage, then click the Path button (Mark as Current Stage / Mark Stage as Complete / Select Closed Stage) and return the outcome (stage changed or the validation error) with toasts. \"editKeyFields\": open the key fields' Edit and list the editable fields; with fields, fill them and Save (submit), returning errors."
+ },
+ {
+  "name": "browser_steps",
+  "short": "Run a whole test case in one call; stops at the first failure and saves evidence. steps: [{action, ...params, expect?}]. Actions: navigate {url} (opens a tab if none), click {text}, fill {fields:[{label,value}], submit?}, record_action {label}, path {do,stage}, wait_for {text}, get_text {selector|scope}, press_key {key}, options {label}. expect: {toast, error, fieldError, text, textGone, url, outcome}. Example: [{\"action\":\"navigate\",\"url\":\"https://<org>/lightning/o/Case/new\"},{\"action\":\"fill\",\"fields\":[{\"label\":\"Subject\",\"value\":\"Bridge Test 1\"}],\"submit\":\"Save\",\"expect\":{\"toast\":\"was created\"}}]. A blocked save: expect {\"error\":\"<message>\"}.",
+  "full": "Run several browser actions in ONE call (saves a tool call per action). steps: ordered list of {action, ...that tool's parameters, expect?}. Actions: navigate, click, fill, record_action, path, wait_for, get_text, press_key, dialog, type, options. Optional per-step expect: {toast, error, fieldError, text, textGone, url, outcome, current} (case-insensitive substrings; with expect.error the step passes only if that error appears). Old alerts: toasts/errors left on screen from an earlier action never count; each step reports only the alerts it produced (older ones as \"old alerts ignored\"), expect.error also accepts the server's answer to the step's save (so the same error repeated in the same element still counts), and before an acting step with expect.error/expect.toast open toasts and error popovers are closed (per-step dismissAlerts: false keeps them, true always closes them; allowStale: true lets wait_for/expect.text/expect.toast accept text in an old alert). Stops at the first failing step. Returns one compact line per step and a final PASS/FAIL line. Example: open record, try a Path stage move expecting the validation error, fill the key field, retry, expect the stage change. In the report, actions are grouped into one test step up to the one with expect or submit; stepTitle (on the first action) names that step.\n\nParameters per action:\nnavigate {url} | click {text | ref | selector} | fill {fields:[{label,value}], submit?} | record_action {label} | path {do: read|select|mark|editKeyFields, stage?} | wait_for {text | textGone | urlIncludes} | get_text {selector | text} | press_key {key} | dialog {accept} | type {selector,value} | options {label}\nNOTE: for path, browser_path's \"action\" parameter is written \"do\" (here \"action\" names the step type).\n\nExample:\n{\"steps\":[\n {\"action\":\"navigate\",\"url\":\"https://<org>/lightning/o/Opportunity/new\",\"stepTitle\":\"Create the opportunity\"},\n {\"action\":\"fill\",\"fields\":[{\"label\":\"Opportunity Name\",\"value\":\"Bridge Test 1\"},{\"label\":\"Stage\",\"value\":\"Prospecting\"},{\"label\":\"Close Date\",\"value\":\"12/31/2026\"}],\"submit\":\"Save\",\"expect\":{\"toast\":\"was created\"}},\n {\"action\":\"path\",\"do\":\"mark\",\"stage\":\"Qualification\",\"stepTitle\":\"Move the stage\",\"expect\":{\"outcome\":\"stage changed\"}}\n]}"
+ },
+ {
+  "name": "browser_debuglog",
+  "short": "Apex debug logs: root cause of errors, trace what changed and why (flow, trigger), capture.",
+  "full": "Debug logs, set up by the developer only (their Salesforce CLI: node mcp-server/src/cli.js debuglog setup; started from the extension popup). status: not set up / ready / on (org, user, minutes left). analyze: read the configured user's logs from the last N minutes (default 10) and give the root cause (the failure, the class / trigger and line matched to the local source, debug lines, DML); full logs are saved locally. trace: \"what changed and why\" when there is no error: finds the right log among many (time window from your first action, the record's last modified time, then a search of each log for the record and data changes) and returns the fields set, each with what set it (flow element, trigger / Apex line, workflow rule, the LWC that called the Apex) and its source file; trace.md (readable, shareable) and trace.json are saved; terms (comma-separated) keep only the logs that contain them and show where. status also returns the last \"Find in logs\" search from the extension popup (lastSearchByDeveloper, with its trace.md): read it when they say they searched the logs. Capture (shared with the extension popup of the developer: one capture, either side can start, stop, search or read it; each step is marked with who made it): capture_start marks \"from now\" (optional recordId / terms; logging must already be on: you cannot turn it on, the developer does in the popup); capture_stop marks the end; capture_search sets the search words (record ids, values, flow / element / class names) and fetches new logs: every log of every user in the window is listed with hints (has the record, has an error, changes data, where the words appear), ordered, none hidden; capture_view gives the capture (and catches up), with ids (comma-separated log ids) it explains those logs (\"what changed and why\", trace.md, every log of the window saved with an index) and with id it explains one. Read it when the developer says they captured something. Adding logging for another user is a button in the popup, for the developer only. status also says if a capture is running. stop: end the logging window now. remove: remove the setup from the org. You cannot set up or start debug logs; failed browser_steps runs get the root cause automatically while logging is on."
+ },
+ {
+  "name": "browser_evidence",
+  "short": "Test evidence: annotated screenshot to disk, list runs, open dashboard.",
+  "full": "Test evidence for reports. action \"capture\": annotated screenshot of the current tab (the element last clicked/typed into outlined, error messages and toasts boxed, a caption banner with the status) saved into project/run/case on disk; returns only the file path (no image, no tokens). \"runs\": list recent test runs with pass/fail totals. \"dashboard\": start the local evidence dashboard (TestRail-style runs, cases, steps, screenshots, reviewer results) and return its URL. browser_steps captures evidence automatically."
+ },
+ {
+  "name": "browser_plan",
+  "short": "Test plans to repeat. Keep this session's tests: action=from_run plan=<id> lock=true. Also list, run, compare, save, mode.",
+  "full": "Plans: fixed test cases, run exactly as saved, for rechecks (\"I built X last week, check it still works\") and regressions after changes. Workflow: 1) save cases (action=save, or action=from_run to promote the passed steps of an earlier exploratory run into one case, made replayable: start page, {{run}} in created names; without run it takes this session's run; several cases become one plan case each; lock: true locks it at once); 2) lock (freezes the version as the baseline); 3) mode=plan (or the user turns plan mode on in the extension popup): only planned steps can act on the page, reading stays allowed; 4) run: every case runs as saved, each case is listed even when not run, and the result is compared with the previous run (newly failing, fixed, still failing, flaky); 5) when behaviour changes on purpose: revise (new draft version), save, lock. A case is {caseId (stable, e.g. \"TC01\"), title, purpose?, steps, cleanup?}; a step is a browser_steps step plus expected (words, for the report) and save (\"opp\": keeps the Id of the record the step opened or created). Placeholders in step text: {{run}} (unique per run, for record names), {{stamp}}, {{today}}, {{today+7}}, {{opp}}, {{opp.url}}, {{opp.object}}. Each case needs at least one expect; cleanup steps always run after the case. In a run, a step whose command could not act (element not found, timeout) is retried once; a wrong result is never retried. In plan mode do not improvise: report failures as they are; to test something new, add it to the plan or switch to explore."
+ },
+ {
+  "name": "browser_options",
+  "short": "Dropdown values; labels: several fields in one call.",
+  "full": "List the options of picklist/combobox/lookup dropdowns, then close them again (no Escape needed). Several at once: labels: [\"Type\", \"Rating\"]. One: label, ref, text or selector. A field that is not on the page is reported and the others are still read. To choose a value use browser_fill."
+ },
+ {
+  "name": "browser_type",
+  "short": "Type into one element (prefer browser_fill for form fields).",
+  "full": "Type text into a specific element (ref/text/selector). Clears it first by default. Uses trusted keyboard input. For filling forms by label prefer browser_fill."
+ },
+ {
+  "name": "browser_select",
+  "short": "Native <select> option (Lightning picklists: browser_fill).",
+  "full": "Select option(s) in a native <select> by value or label. For Lightning picklists use browser_fill."
+ },
+ {
+  "name": "browser_press_key",
+  "short": "Keyboard: Enter, Escape, Tab, shortcuts.",
+  "full": "Press a key or combo (Enter, Escape, Tab, ArrowDown, Backspace, Control+A, Shift+Tab, ...), optionally focusing an element first."
+ },
+ {
+  "name": "browser_hover",
+  "short": "Hover: menus, tooltips.",
+  "full": "Move the mouse over an element (menus, tooltips)."
+ },
+ {
+  "name": "browser_scroll",
+  "short": "Scroll page or element into view.",
+  "full": "Scroll an element into view (ref/text/selector), or scroll the page by dy pixels / direction."
+ },
+ {
+  "name": "browser_screenshot",
+  "short": "LAST RESORT image, visual UI/layout review only; never to read data.",
+  "full": "LAST RESORT. Screenshot for VISUAL UI/UX REVIEW ONLY (layout, styling, alignment, visual regressions). Never use it to read data, check values, find elements or confirm an action worked: browser_snapshot, browser_get_text and the action results already return that as text, far cheaper. Viewport, full page, or one element (ref/text/selector)."
+ },
+ {
+  "name": "browser_get_text",
+  "short": "Read visible text: record values, tables, errors.",
+  "full": "Visible text of the page (all frames, through shadow DOM) or of one element. Good for reading record details, tables, error messages."
+ },
+ {
+  "name": "browser_wait_for",
+  "short": "Wait for text, element, URL, network idle.",
+  "full": "Wait until text appears/disappears, a selector appears/disappears, the URL contains a string, or the network is idle. Without conditions it just waits timeoutMs. text found only in a toast/alert left over from an earlier action does not count (allowStale: true accepts it)."
+ },
+ {
+  "name": "browser_evaluate",
+  "short": "Run JavaScript in the page.",
+  "full": "Evaluate a JavaScript expression in the page (top frame, page world) and return the JSON result. Promises are awaited."
+ },
+ {
+  "name": "browser_console",
+  "short": "Console messages, JS errors.",
+  "full": "Console messages and uncaught exceptions captured in the tab (captured from the moment Claude opened/attached to it)."
+ },
+ {
+  "name": "browser_network",
+  "short": "Network requests, failed calls, response body (Apex/Aura errors).",
+  "full": "Network requests captured in the tab (method, status, type, url, duration). failedOnly=true for errors (>=400 / failed). Pass requestId to fetch a response body (e.g. an Aura/Apex error payload)."
+ },
+ {
+  "name": "browser_dialog",
+  "short": "Accept or dismiss alert/confirm/prompt.",
+  "full": "Accept or dismiss a JavaScript alert/confirm/prompt/beforeunload dialog that is blocking the tab."
+ },
+ {
+  "name": "browser_upload",
+  "short": "Upload files to a file input.",
+  "full": "Set files on a file input (or a component containing one, e.g. lightning-file-upload). Paths are absolute local paths."
+ }
+]

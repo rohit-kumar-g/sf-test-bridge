@@ -1,0 +1,20 @@
+name: Diagnosis report
+description: Send the report from the dashboard (Performance > Report to the developer)
+title: "Diagnosis report"
+labels: ["diagnosis"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. The report has no org names, records or values; please do not add any.
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: Drag the saved file (sf-test-bridge-report-....json) into this box, or paste the copied text.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What went wrong or was slow?

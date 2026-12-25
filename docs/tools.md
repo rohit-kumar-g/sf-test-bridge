@@ -9,6 +9,7 @@ Every tool the MCP server offers, how a whole test case runs in one call, and th
 | `browser_open`, `browser_navigate`, `browser_tabs`, `browser_close` | Open and manage tabs. Each Claude session's tabs open in its own window and a "Claude · <session>" tab group |
 | `browser_hard_reload` | Clear the cache of the tab's domain and reload, e.g. when a deploy doesn't show yet (IndexedDB too, so Lightning component data goes). You stay logged in |
 | `browser_end_session` | The session's browser work is done: release (or close) its tabs |
+| `browser_tool_help` | Full usage of named tools. The tool list itself has only a short line each, to save tokens |
 | `browser_guide` | **Required first, once per session**: your instructions for the agent (purpose, role, rules, when to stop and ask) plus the current state |
 | `browser_brief` | Record the brief agreed with you (org, what to test, expected result, read-only or write). Required before any write |
 | `browser_doctor` | Check the setup and say what to fix |
@@ -38,7 +39,7 @@ Each action's result includes what happened afterwards: URL, toasts, field error
 ]}
 ```
 
-`expect` takes `toast`, `error`, `fieldError`, `text`, `textGone`, `url`, `outcome` and `current` (Path stage). The run stops at the first failed step.
+`expect` takes `toast`, `error`, `fieldError`, `text`, `textGone`, `url`, `outcome` and `current` (Path stage). The run stops at the first failed step. The first `navigate` opens a tab if the session has none. When a step saves a record, its line also says what the server answered (`server saved Account 001...`), so a save is confirmed even when no toast shows.
 
 ## Plans and plan mode (rechecks and regressions)
 
@@ -52,9 +53,11 @@ A **plan** is a set of test cases saved once and **locked** as a version. Each r
 - retries a step once only when its command could not act at all (element not found, timeout). A wrong result is never retried;
 - compares each case with the last run that ran it: **newly failing**, **fixed**, **still failing**, **flaky**.
 
+The quickest way to a plan is from tests that just passed: `browser_plan action=from_run plan=<id> lock=true`. Each checked case becomes a plan case that opens its own start page and gives the records it creates a new name in every run.
+
 **Plan mode** makes a session keep to its plans: only planned steps can act on the page (reading stays allowed), and any other click, fill or record action is refused with the call to make instead. Turn it on:
 
-- in the extension popup: the **Explore / Plan mode** button next to each Claude session, or **Settings > New Claude sessions start in**;
+- in the extension popup: the mode picker (**SF / Plan / Guided / Free walk**) next to each Claude session, or **Settings > New Claude sessions start in**;
 - by asking the agent ("re-run the Opportunity checks"), or the agent turns it on itself for a recheck (`browser_plan action=mode mode=plan`).
 
 ### Example
@@ -99,6 +102,7 @@ In guided mode **you do every click, keystroke and choice**. The agent reads the
 - the card says what to do, why, and the step number;
 - text to type or search is on the card, with **Copy**, and **Paste & search** when the element takes typing (it pastes the text and presses Enter for you, only when you click it);
 - you just do the step: the extension sees it (a click on the element, Enter or Space on it, typing the text from the card, changing a value, Paste & search) and tells the agent. There is no Done button. **Stop** tells the agent to stop and ask you. You can drag the card out of the way.
+- a picture of the step is saved first, so the element takes your click a fraction of a second after it lights up. The dashboard's **Guided** page shows every step: the picture, why it was shown, and what you did. Set `BROWSER_BRIDGE_EVIDENCE=off` to save none.
 
 Every command that acts on the page is refused in guided mode, even ones that look harmless: clicks, fills, typing, keys, picklists, record actions, the Path tool (it clicks even to read), dialogs, uploads, JavaScript, hover, and going to another address in an open tab. Planned steps are refused too. Reading is allowed, and `browser_open` can still open a new tab on an allowed page.
 
@@ -121,17 +125,23 @@ The answers: `clicked`, `pasted`, `entered`, `typed`, `changed` (the step is don
 **Free walk** lets the agent work on sites outside Salesforce: a docs site, an internal tool, a test page.
 
 - **Only you turn it on**, in the popup: the mode picker next to the Claude session (Control tab), or **Settings > New Claude sessions start in** for every new session. It stays on until you switch it off. The agent can't turn it on.
-- **Outside Salesforce** the agent works as in explore mode, with **no brief**. Delete-type clicks (Delete, Merge, mass updates…) still wait for your **Approve** in the popup.
+- **Outside Salesforce** the agent works as in SF mode, with **no brief**. Delete-type clicks (Delete, Merge, mass updates…) still wait for your **Approve** in the popup.
 - **The site lists still apply.** Add the sites you want in the popup's **Sites** tab: the default lists allow only Salesforce record and app pages.
 - **Salesforce pages keep every usual rule**: a brief before writes, production read-only, approvals, and staying in the brief's org.
 - Password fields and logins stay refused everywhere.
 
 ## Test evidence dashboard
 
-`browser_steps` saves an annotated screenshot after each step into `evidence/<project>/<run>/<case>/`. It marks the element acted on, errors in red and toasts in green. Claude gets back only the file path, not the image.
+`browser_steps` saves an annotated screenshot after each step into `evidence/<project>/<run>/<case>/`. Without a project and run name, the org and the target of the brief are used. Single actions under a write brief are saved too, without pass/fail. It marks the element acted on, errors in red and toasts in green. Claude gets back only the file path, not the image.
 
-To view the evidence, click **Dashboard** in the extension popup, ask Claude to start it, or run `node dashboard/server.js` and open http://127.0.0.1:17380. It shows runs, cases and steps with their screenshots, and a reviewer can mark a case passed, failed, blocked or retest, with a comment. **Plans** lists each plan's versions, cases and runs; a plan run shows every planned case, each step's expected result, and what changed since the previous run.
+To view the evidence, click **Dashboard** in the extension popup, ask Claude to start it, or run `node dashboard/server.js` and open http://127.0.0.1:17380. It opens on the recent runs, grouped by org, with pass/fail, search and filters. A run lists its steps beside one large screenshot; a failed step says what was expected and what came instead. The records it created are linked. **Newer** and **Older** go from run to run; the arrow keys go through the steps. A reviewer can mark a case passed, failed, blocked or retest, with a comment. **Plans** lists each plan's versions, cases and runs; a plan run shows every planned case, each step's expected result, and what changed since the previous run.
+
+**Settings** (the icon at the top right) deletes runs and plans: the ones you choose, old runs, or all. They go to a trash first, where you can restore them until you empty it.
 
 ---
 
 [← Back to the README](../README.md)
+
+**Results.** When the agent ends its session it saves one row per check (pass, fail or not checked, and what was seen). A run opens on that table.
+
+**Performance** (`#/performance`) shows how your setup performs: a verdict per area (page speed, clicks, agent, reliability and more), where the time goes (agent, Salesforce, the bridge making sure pages are ready, screenshots, the bridge working), calls and time per test, page speed per org, problems and what to do, tools and recent sessions. It is made from the action log every tool writes itself (`BROWSER_BRIDGE_ACTION_LOG`); it stays on your computer and costs the agent nothing. **Report to the developer** on that page saves an anonymous report to send yourself; `#/reports` opens reports you received.

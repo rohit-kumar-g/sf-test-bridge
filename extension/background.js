@@ -19,7 +19,7 @@
 // and shows where to act (highlight). Nothing that acts on the page runs,
 // and the user's own site lists don't limit reading and highlighting.
 
-importScripts('sitepolicy.js', 'planmode.js', 'guided.js');
+importScripts('sitepolicy.js', 'planmode.js', 'guided.js', 'foreignframes.js');
 
 const DEFAULT_PORT = 17345;
 const PING_MS = 20_000;
@@ -118,7 +118,11 @@ function siteCheckLane(lane, url) {
 }
 // For a tab: by the mode of the session that owns it.
 const siteCheckFor = (tabId, url) => siteCheckLane(S.lanes[S.owner[tabId]], url);
-const siteRefusal = (url, why) => `${url} is outside the sites the user allows Claude to work on (${why}). `
+// A redirect here means the browser is logged out, not that a site is missing from the lists.
+const SF_LOGIN = /^https:\/\/(login|test)\.salesforce\.com\/|^https:\/\/[^/]+\.my\.salesforce\.com\/(\?|$|login)/i;
+const siteRefusal = (url, why) => SF_LOGIN.test(url)
+  ? 'Not logged in to Salesforce: the page went to the login screen. Ask the user to log in in this browser, then try again. Do not log in yourself.'
+  : `${url} is outside the sites the user allows Claude to work on (${why}). `
   + 'Nothing was done on that page. The user manages the allowed and blocked sites in the SF Test Bridge popup (Sites tab), '
   + 'or switches this session to guided mode (the user clicks, you only read and highlight), where their lists do not apply.';
 class SiteBlocked extends Error {}
@@ -451,9 +455,11 @@ async function endLane(laneId, { closeTabs = S.closeOnEnd, why = '' } = {}) {
   const closed = [];
   const released = [];
   for (const t of tabs) {
+    // guided mode: the text in the form is the user's own, so such a tab stays open
+    if (closeTabs && (await removeTab(t, { discard: !isGuided(lane) })).closed) { closed.push(t); continue; }
     await releaseTab(t).catch(() => {});
-    if (closeTabs) { await chrome.tabs.remove(t).then(() => closed.push(t), () => {}); }
-    else { await chrome.tabs.ungroup(t).catch(() => {}); released.push(t); }
+    await chrome.tabs.ungroup(t).catch(() => {});
+    released.push(t);
   }
   delete S.lanes[laneId];
   if (isGuided(lane) && why !== 'ended by the user') S.guidedKeep[laneId] = lane.mode;
@@ -495,6 +501,27 @@ async function releaseTab(tabId) {
   forgetTab(tabId);
   await saveSession();
   await detach(tabId);
+}
+// Close a tab. With unsaved text in a form Chrome asks "Leave site?" first; the
+// bridge must still be attached to see and answer that, so the tab is released
+// only afterwards. discard: false keeps the tab (and what was typed) instead.
+async function removeTab(tabId, { discard = true } = {}) {
+  let done = false;
+  let unsaved = false;
+  chrome.tabs.remove(tabId).then(() => { done = true; }, () => { done = true; });
+  for (const t0 = Date.now(); !done && Date.now() - t0 < 8000;) {
+    const d = dbg.get(tabId);
+    if (d?.attached && d.dialog?.type === 'beforeunload') {
+      unsaved = true;
+      d.dialog = null;
+      await withTimeoutFn(chrome.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: discard }), 4000, () => 'timed out').catch(() => {});
+      if (!discard) break;
+    }
+    await sleep(50);
+  }
+  const closed = !(await chrome.tabs.get(tabId).catch(() => null));
+  await releaseTab(tabId).catch(() => {});
+  return { closed, unsaved };
 }
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ready;
@@ -590,11 +617,57 @@ function dbgRec(tabId) {
   }
   return d;
 }
+// Another extension's frame cuts the debugger off (foreignframes.js). Take such
+// frames out of the tab; give up after FOREIGN_ROUNDS on one page (they keep
+// coming back). Not in guided mode: the user works that page themselves.
+const FOREIGN_ROUNDS = 3;
+// narrower than this, Lightning hides actions and tabs in "More" menus
+const MIN_WIDTH = 1280;
+// Only for a window the bridge has just opened: the user's windows stay as they are.
+async function widenWindow(w) {
+  if (w.width >= MIN_WIDTH) return;
+  for (const width of [1440, MIN_WIDTH]) { // too wide for a small screen: Chrome refuses the bounds
+    if (await chrome.windows.update(w.id, { left: 0, top: 0, width }).then((u) => u.width >= MIN_WIDTH, () => false)) return;
+  }
+  await chrome.windows.update(w.id, { state: 'maximized' }).catch(() => {});
+}
+async function clearForeignFrames(tabId) {
+  const d = dbgRec(tabId);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || !S.controlled[tabId] || isGuided(S.lanes[S.owner[tabId]] || {})) return false;
+  const page = String(tab.url || '').split(/[?#]/)[0];
+  if (d.foreign?.page !== page) d.foreign = { page, rounds: 0, ids: d.foreign?.ids || [], told: false };
+  if (d.foreign.rounds >= FOREIGN_ROUNDS) return false;
+  const all = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null)) || [];
+  const frameIds = all.filter((f) => siteCheckFor(tabId, f.url).allowed).map((f) => f.frameId);
+  if (!frameIds.length) return false;
+  const res = await withTimeoutFn(chrome.scripting.executeScript({ target: { tabId, frameIds }, func: removeForeignFrames, args: [chrome.runtime.id] }), 5000, () => 'timed out').catch(() => []);
+  const ids = res.flatMap((r) => r?.result || []);
+  if (!ids.length) return false;
+  d.foreign.rounds++;
+  d.foreign.ids = [...new Set([...d.foreign.ids, ...ids])];
+  d.attached = false;
+  await sleep(100);
+  return true;
+}
+const BLOCKED_HELP = 'Console, network, server-reply and stall detection are off on this page, and screenshots use the visible tab. Fix: turn that extension off for this site, or use a separate browser profile for testing.';
+// What the agent and browser_doctor should know about the debugger on a tab.
+function debuggerNote(tabId) {
+  const d = dbg.get(tabId);
+  if (!d) return null;
+  const ids = d.foreign?.ids?.length ? ` (extension id ${d.foreign.ids.join(', ')}, see chrome://extensions)` : '';
+  if (!d.attached && d.cdpUnavailable) {
+    return BLOCKED_RE.test(d.cdpUnavailable)
+      ? `debugger blocked: another extension's frame is on this page${ids}. ${BLOCKED_HELP}`
+      : `debugger unavailable: ${d.cdpUnavailable}`;
+  }
+  return ids ? `removed another extension's frame from this tab because it cut the debugger off${ids}; a reload brings it back. Turn that extension off for this site to avoid this.` : null;
+}
 async function attach(tabId) {
   const d = dbgRec(tabId);
   if (d.attached) return d;
   if (d.attaching) { await d.attaching; return d; }
-  d.attaching = (async () => {
+  const connect1 = async () => {
     try {
       await chrome.debugger.attach({ tabId }, '1.3');
     } catch (e) {
@@ -615,7 +688,12 @@ async function attach(tabId) {
     if (hung.length) d.stalled = `${hung.join(', ')} did not answer`;
     // Make the page believe it has focus even if the window is in the background.
     await withTimeoutFn(chrome.debugger.sendCommand(t, 'Emulation.setFocusEmulationEnabled', { enabled: true }), 3000, () => 'focus emulation timed out').catch(() => {});
-  })();
+  };
+  d.attaching = connect1().catch(async (e) => {
+    d.attached = false;
+    if (!BLOCKED_RE.test(e.message) || !(await clearForeignFrames(tabId))) throw e;
+    await connect1();
+  });
   try { await d.attaching; } catch (e) { d.cdpUnavailable = e.message; throw e; } finally { d.attaching = null; }
   return d;
 }
@@ -637,7 +715,16 @@ async function cdp(tabId, method, params = {}, timeoutMs = 15_000) {
   await attach(tabId);
   // The dialog note is built when the timeout fires (a dialog often opens
   // during the command, e.g. beforeunload during Page.navigate).
-  return withTimeoutFn(chrome.debugger.sendCommand({ tabId }, method, params), timeoutMs, () => `${method} timed out after ${timeoutMs}ms${dialogNote(tabId)}`);
+  const send = () => withTimeoutFn(chrome.debugger.sendCommand({ tabId }, method, params), timeoutMs, () => `${method} timed out after ${timeoutMs}ms${dialogNote(tabId)}`);
+  try {
+    return await send();
+  } catch (e) {
+    if (!BLOCKED_RE.test(e.message)) throw e;
+    dbgRec(tabId).attached = false;
+    if (!(await clearForeignFrames(tabId))) { dbgRec(tabId).cdpUnavailable = e.message; throw e; }
+    await attach(tabId);
+    return send(); // the refused command did not run, so it is safe to send again
+  }
 }
 const withTimeoutFn = (p, ms, msgFn) => {
   let t;
@@ -656,6 +743,7 @@ function dialogNote(tabId) {
 // abandoned (watchdog fired, hub gave up, or a newer command for the same tab
 // arrived) is cancelled: its next CDP/content-script call throws instead of
 // acting on the page minutes later.
+const listRead = new Set(); // tabs where a dropdown was read and closed, and nothing acted on the page since
 const runs = new Map(); // tabId -> {id, method, step, stepAt, started, cancelled}
 let runSeq = 0;
 class Cancelled extends Error {}
@@ -663,9 +751,23 @@ function checkRun(tabId) {
   const r = runs.get(tabId);
   if (r?.cancelled) throw new Cancelled(`command ${r.method} was cancelled (${r.cancelled})`);
 }
+// Where a command's time went, per kind of step (names and seconds left out).
+function endPhase(r) {
+  const k = r.step.replace(/ to https?:.*$|\s*[("].*$/, '');
+  r.phases[k] = (r.phases[k] || 0) + Date.now() - r.stepAt;
+}
+// The last ms went to making sure, not to Salesforce: the page was already quiet
+// or complete, or the bridge went on without the quiet it had waited for.
+function ownWait(tabId, ms) {
+  const r = runs.get(tabId);
+  ms = Math.min(ms, r ? Date.now() - r.stepAt : 0);
+  if (ms <= 0) return;
+  r.phases['making sure the page is ready'] = (r.phases['making sure the page is ready'] || 0) + ms;
+  r.stepAt += ms;
+}
 function step(tabId, what) {
   const r = runs.get(tabId);
-  if (r) { r.step = what; r.stepAt = Date.now(); }
+  if (r) { endPhase(r); r.step = what; r.stepAt = Date.now(); }
   checkRun(tabId);
 }
 const DIALOG_OK = new Set(['dialog', 'status', 'tabs', 'console', 'network', 'close', 'reload', 'open', 'cancel']);
@@ -681,6 +783,11 @@ function blockedError(tabId, r) {
 chrome.debugger.onDetach.addListener((src, reason) => {
   const d = dbg.get(src.tabId);
   if (d) { d.attached = false; d.inflight.clear(); if (reason === 'canceled_by_user') d.cdpUnavailable = 'debugger detached by user'; }
+  // The tab is still there: another extension's frame may have cut us off. Get
+  // back at once, so the next save's reply is still captured.
+  if (d && reason === 'target_closed') {
+    setTimeout(async () => { if (await clearForeignFrames(src.tabId)) await attach(src.tabId).catch(() => {}); }, 50);
+  }
 });
 
 function pushCapped(arr, item, cap) { arr.push(item); if (arr.length > cap) arr.splice(0, arr.length - cap); }
@@ -741,31 +848,38 @@ chrome.debugger.onEvent.addListener((src, method, p) => {
         if (prev) { prev.status = p.redirectResponse.status; prev.ok = true; prev.redirected = true; d.network.delete(p.requestId); d.network.set(`${p.requestId}#${prev.seq}`, prev); }
       }
       d.network.set(p.requestId, r);
+      if (!isLongLived(r) && !NOISE_URL.test(r.url)) d.lastNet = Date.now();
       if (d.network.size > NETWORK_CAP) d.network.delete(d.network.keys().next().value);
-      if (!isLongLived(r)) d.inflight.set(p.requestId, Date.now());
+      if (!isLongLived(r) && !NOISE_URL.test(r.url)) d.inflight.set(p.requestId, Date.now());
       break;
     }
     case 'Network.responseReceived': {
       const r = d.network.get(p.requestId);
+      // an endless answer: what it brings shows as changes of the page
+      if (/event-stream|ndjson|x-mixed-replace/i.test(p.response.mimeType || '')) { d.inflight.delete(p.requestId); requestEnded(); }
       if (r) { r.status = p.response.status; r.statusText = p.response.statusText; r.mimeType = p.response.mimeType; r.ok = p.response.status < 400; }
       break;
     }
     case 'Network.loadingFinished': {
       const r = d.network.get(p.requestId);
       if (r) { r.done = true; r.durationMs = Date.now() - r.time; r.bytes = p.encodedDataLength; }
+      if (d.inflight.has(p.requestId)) d.lastNet = Date.now();
       d.inflight.delete(p.requestId);
+      requestEnded();
       break;
     }
     case 'Network.loadingFailed': {
       const r = d.network.get(p.requestId);
       if (r) { r.done = true; r.ok = false; r.failed = true; r.errorText = p.errorText; r.canceled = p.canceled; r.blockedReason = p.blockedReason; }
       d.inflight.delete(p.requestId);
+      requestEnded();
       break;
     }
   }
 });
 // Telemetry beacons that fail routinely; still listed by browser_network.
-const NOISE_URL = /InstrumentationBeacon|\/_ui\/common\/request\/servlet|\/csp-report/i;
+// SetupDomainRolloutServlet: Lightning's probe of the Setup domain, often never answered
+const NOISE_URL = /InstrumentationBeacon|SetupDomainRolloutServlet|\/_ui\/common\/request\/servlet|\/csp-report/i;
 function isLongLived(r) {
   return r.type === 'EventSource' || r.type === 'WebSocket' || /\/cometd\/|\/longpoll|event-?stream/i.test(r.url);
 }
@@ -785,10 +899,31 @@ async function waitForLoad(tabId, timeoutMs = 30_000) {
   }
   return false;
 }
+// browser_steps says what the next step needs (next): { wait: true } when that
+// step waits for itself, { header: true } for a record's action buttons,
+// { label } for a form field, else a click target. The
+// page is ready once that is there and holds still; Lightning keeps fetching for
+// seconds more. false: not seen in time, wait for the network as usual.
+async function nextReady(tabId, next) {
+  if (!next || !dbg.get(tabId)?.attached) return false;
+  if (next.wait) return true;
+  step(tabId, 'waiting for what the next step needs');
+  let seen = 0;
+  let since = 0;
+  const there = !!(await poll(async () => {
+    const at = await (next.header ? callFrame(tabId, 0, 'headerActions', {}).then((a) => a.length) : next.label ? locateFieldOnce(tabId, next.label, next) : locateOnce(tabId, next)).catch(() => null);
+    const m = at && await callFrame(tabId, 0, 'modalState').catch(() => null);
+    seen = m && (!m.open || m.ready) && !(await spinning(tabId)) ? seen + 1 : 0;
+    if (seen === 1) since = Date.now();
+    return seen >= 3;
+  }, 8000, 200));
+  if (there) ownWait(tabId, Date.now() - since);
+  return there;
+}
 // Network idle: no in-flight (non long-poll) request for `quietMs`.
 async function waitIdle(tabId, { quietMs = 500, timeoutMs = 5000 } = {}) {
   const d = dbg.get(tabId);
-  if (!d?.attached) { await sleep(Math.min(700, timeoutMs)); return false; }
+  if (!d?.attached) { await sleep(Math.min(700, timeoutMs)); ownWait(tabId, Math.min(700, timeoutMs)); return false; }
   const start = Date.now();
   let quietSince = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -799,9 +934,10 @@ async function waitIdle(tabId, { quietMs = 500, timeoutMs = 5000 } = {}) {
       else busy = true;
     }
     if (busy || d.dialog) quietSince = now;
-    else if (now - quietSince >= quietMs) return true;
+    else if (now - quietSince >= quietMs) { ownWait(tabId, now - quietSince); return true; }
     await sleep(100);
   }
+  ownWait(tabId, Date.now() - start);
   return false;
 }
 
@@ -901,6 +1037,11 @@ async function locate(tabId, target) {
         steps++;
         scrollDone = r.atEnd || !r.moved || steps >= 40;
         await waitIdle(tabId, { quietMs: 300, timeoutMs: 2500 });
+        continue;
+      }
+      // not there yet, but the page is still loading: wait for it (wait cycle)
+      if (Date.now() > deadline && (await spinning(tabId))) {
+        await pollWhileBusy(tabId, async () => !(await spinning(tabId)), 0);
         continue;
       }
       if (Date.now() > deadline) {
@@ -1037,6 +1178,7 @@ async function pageReport(tabId, before, { alerts = true } = {}) {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   const out = { tabId, title: tab?.title, url: tab?.url };
   const d = dbg.get(tabId);
+  if (d?.foreign?.ids.length && !d.foreign.told) { d.foreign.told = true; out.debugger = debuggerNote(tabId); }
   if (d?.dialog) out.dialog = d.dialog;
   if (alerts && !d?.dialog) {
     const a = await callFrame(tabId, 0, 'alerts').catch(() => null);
@@ -1053,24 +1195,114 @@ async function pageReport(tabId, before, { alerts = true } = {}) {
   }
   return out;
 }
-async function settle(tabId, timeoutMs = 3000) {
-  step(tabId, 'waiting for the page to settle');
-  await sleep(120);
-  await waitIdle(tabId, { quietMs: 400, timeoutMs });
-  // Lightning shows "Loading..." as the title while it builds the next view
-  await poll(async () => !/^Loading\b/i.test((await chrome.tabs.get(tabId)).title || ''), 10_000, 250);
-  // A modal still loading (empty shell, spinner, controls still appearing)
-  // is not settled: wait until its control count is stable.
-  let prev = -1;
-  let stable = 0;
-  await poll(async () => {
-    const m = await callFrame(tabId, 0, 'modalState').catch(() => ({ open: false }));
-    if (!m.open) return true;
-    stable = m.ready && m.controls === prev ? stable + 1 : 0;
-    prev = m.controls;
-    return stable >= 2;
-  }, 8000, 250);
+// Requests this command caused and the page may still be waiting for. Not
+// counted: those that ran before it, images, and Salesforce's own bookkeeping.
+// (an Aura request names its actions in the URL: all of them must be bookkeeping).
+const BACKGROUND_ACTION = /\.(logFingerprint|updateMru|getSystemMessages|getHasSeenAppNavDocked|getDockableActionsList|getSessionTimeoutConfig)$|\.(OnboardingManager|DefenseHook|UnsupportedContainer\w*|AssistantSuggestionsDataProvider|ConversationRuntimeProxy|EvfSdk|Notifications)\./;
+function isBackground(url) {
+  if (/\/security\/session\/SessionTimeServlet/.test(url)) return true;
+  if (!/\/aura\?/.test(url)) return false;
+  try {
+    const actions = [...new URL(url).searchParams.keys()].filter((k) => k.includes('.') && !/^aura\.(mode|app|context|token)$/.test(k));
+    return actions.length > 0 && actions.every((a) => BACKGROUND_ACTION.test(a));
+  } catch { return false; }
 }
+// Trackers and ads on other sites: nothing on the page waits for them.
+const TRACKER_HOST = /(^|\.)(google-analytics|googletagmanager|googleadservices|googlesyndication|doubleclick|hotjar|segment|mixpanel|amplitude|sentry|datadoghq|browser-intake-datadoghq|nr-data|newrelic|fullstory|clarity|bugsnag|logrocket|cloudflareinsights|scorecardresearch|criteo|taboola|outbrain|quantserve|heapanalytics|pendo|omtrdc|demdex|adnxs|matomo|plausible)\.[a-z.]{2,8}$|^(bat\.bing\.com|connect\.facebook\.net|px\.ads\.linkedin\.com|analytics\.tiktok\.com|pagead2\..*)$/i;
+const isTracker = (url) => { try { return TRACKER_HOST.test(new URL(url).hostname); } catch { return false; } };
+function pending(tabId) {
+  const d = dbg.get(tabId);
+  const since = runs.get(tabId)?.netSeq ?? 0;
+  if (!d?.attached) return false;
+  for (const [id, t] of d.inflight) {
+    const r = d.network.get(id);
+    if (r && r.seq > since && Date.now() - t < 15_000 && /^(XHR|Fetch|Document|Script)$/.test(r.type) && !isBackground(r.url) && !isTracker(r.url)) return true;
+  }
+  return false;
+}
+// Resolves when they are finished: told by the browser, not polled.
+const netWaiters = new Set(); // functions called when a request ends
+const requestEnded = () => { for (const f of [...netWaiters]) f(); };
+function answered(tabId, maxMs) {
+  return new Promise((done) => {
+    const end = (v) => { clearTimeout(t); clearInterval(again); netWaiters.delete(look); done(v); };
+    const look = () => { if (!pending(tabId) || dbg.get(tabId)?.dialog) end(true); };
+    const t = setTimeout(() => end(false), maxMs);
+    const again = setInterval(look, 500); // a stuck request stops counting without an event
+    netWaiters.add(look);
+    look();
+  });
+}
+// A page that was just opened: until the browser says it is loaded, or until it
+// has been still for a second (a slow image or advert holds the load back).
+async function pageLoaded(tabId, timeoutMs = 30_000) {
+  step(tabId, 'waiting for the page to load');
+  const t0 = Date.now();
+  let loaded = false;
+  const load = waitForLoad(tabId, timeoutMs).then((v) => { loaded = true; return v; });
+  load.catch(() => { loaded = true; });
+  const still = (async () => {
+    await sleep(1200);
+    while (!loaded && Date.now() - t0 < timeoutMs && !dbg.get(tabId)?.dialog) {
+      if (dbg.get(tabId)?.attached && !pending(tabId)) {
+        const q = await callFrame(tabId, 0, 'whenQuiet', { ms: 1000, maxMs: 1100, __timeoutMs: 4000 }).catch(() => null);
+        if (q?.quiet && !pending(tabId)) return true;
+      }
+      await sleep(100);
+    }
+    return load;
+  })();
+  return Promise.race([load, still]);
+}
+// Wait until the page is done with what the command started: its requests are
+// answered, the page stopped changing (an observer in the page tells), no
+// spinner shows and an open modal has its controls.
+//   hold  - at least this long: something may start late (typing, hover)
+//   leave - title of the modal that a Cancel / Close is closing
+async function settle(tabId, timeoutMs = 3000, { quietMs = 250, hold = 400, leave = null } = {}) {
+  step(tabId, 'waiting for the page to settle');
+  const d = dbg.get(tabId);
+  // blind for requests or for changes inside a frame: be more careful
+  if (!d?.attached) quietMs = Math.max(quietMs, 700);
+  else if (lastTarget.get(tabId)?.loc.frameId) quietMs = Math.max(quietMs, 500);
+  const t0 = Date.now();
+  const left = () => timeoutMs - (Date.now() - t0);
+  let netDone = t0; // since when nothing is pending
+  let q = null;
+  let fails = 0;
+  let wait = Math.max(hold, leave ? 0 : quietMs);
+  while (left() > 0 && !d?.dialog) {
+    checkRun(tabId);
+    if (pending(tabId)) { await answered(tabId, left()); netDone = Date.now(); wait = 150; continue; }
+    const closing = leave && Date.now() - t0 < 2000;
+    try {
+      const maxMs = Math.max(50, Math.min(left(), 600));
+      q = await callFrame(tabId, 0, 'whenQuiet', { ms: closing ? 120 : quietMs, hold: wait, maxMs: Math.max(maxMs, wait), leave: closing ? leave : null, __timeoutMs: 8000 });
+    } catch (e) {
+      if (e instanceof Cancelled || e instanceof TabBlocked || e instanceof SiteBlocked) throw e;
+      // the page is being replaced, or it is one no script can run in
+      if (++fails > 3) { await waitIdle(tabId, { quietMs: 400, timeoutMs: Math.max(500, left()) }); return; }
+      await waitForLoad(tabId, Math.max(200, left()));
+      wait = quietMs;
+      continue;
+    }
+    wait = 0;
+    if (pending(tabId)) continue;
+    // a page that never stops changing (ticker, animation) ends 1 s after the last answer
+    if (q.quiet || (q.calm && Date.now() - netDone >= 1000)) {
+      ownWait(tabId, Math.min(q.idleMs, Date.now() - netDone));
+      if (q.quiet || q.calm) return;
+    }
+  }
+  if (d?.dialog) return;
+  // time is up; only what shows on screen still counts: a page or form that is loading, a spinner
+  await poll(async () => !/^Loading\b/i.test((await chrome.tabs.get(tabId)).title || ''), 10_000, 250);
+  await pollWhileBusy(tabId, async () => !(await spinning(tabId)), 0);
+  await callFrame(tabId, 0, 'whenQuiet', { ms: 0, maxMs: 8000 }).catch(() => {});
+}
+// The outcome is already known: only let the new view finish drawing. Lightning
+// goes on fetching for seconds after that, which nothing here depends on.
+const settleKnown = (tabId) => settle(tabId, 800, { quietMs: 200, hold: 200 });
 
 // Merge alerts/toasts seen while waiting into the report's `alerts`.
 function withToasts(report, outcome) {
@@ -1079,15 +1311,18 @@ function withToasts(report, outcome) {
     for (const t of outcome.toasts) if (!all.includes(t)) all.push(t);
     report.alerts = all;
   }
+  if (outcome?.saved) report.saved = outcome.saved;
   if (report.submitted?.outcome?.result) report.submitted.outcome = report.submitted.outcome.result;
   return report;
 }
 // Buttons that commit a modal/flow screen; after them we wait for the outcome.
 const COMMIT_BUTTON = /^(save|save & new|next|finish|submit|delete|done|confirm|ok|yes|apply|change owner|send)\b/i;
-const currentModal = (tabId) => callFrame(tabId, 0, 'modalState').then((m) => (m.open ? m.title : null)).catch(() => null);
+const screenBefore = new Map(); // tabId -> the flow screen showing before the click
+const currentModal = (tabId) => callFrame(tabId, 0, 'modalState').then((m) => { screenBefore.set(tabId, m.screen); return m.open ? m.title : null; }).catch(() => null);
 // After committing a modal, wait (up to 15s) until it closes, changes
 // (next flow screen / error popover) or shows an error/toast.
-// Toasts are transient, so every alert seen while waiting is collected.
+// Toasts are transient, so every alert seen while waiting is collected: call
+// this right after the click, with no other wait in between.
 async function awaitOutcome(tabId, modalBefore, timeoutMs = 15_000) {
   step(tabId, `waiting for the outcome of "${modalBefore}"`);
   const start = Date.now();
@@ -1098,19 +1333,34 @@ async function awaitOutcome(tabId, modalBefore, timeoutMs = 15_000) {
     return (a?.alerts || []).join(' ');
   };
   let res = 'still open';
-  await poll(async () => {
+  let last = modalBefore;
+  await pollWhileBusy(tabId, async () => {
     const txt = await collect();
+    const bad = await saveError(tabId);
+    if (bad) { res = 'error shown'; if (!seen.includes(bad)) seen.push(bad); return true; }
     const m = await callFrame(tabId, 0, 'modalState').catch(() => ({ open: false }));
-    if (!m.open) { res = 'modal closed'; return true; }
-    if (m.title !== modalBefore) { res = `modal changed: ${m.title}`; return true; }
-    if (/error|snag|complete this field|required|invalid|duplicate|can't|cannot/i.test(txt)) { res = 'error shown'; return true; }
+    // the same new state twice, with no save still running: not a redraw in between
+    const now = m.open ? m.title : null;
+    const steady = now === last && !saving(tabId);
+    last = now;
+    if (!m.open) { if (steady) res = 'modal closed'; return steady; }
+    if (m.title !== modalBefore) { if (steady) res = `modal changed: ${m.title}`; return steady; }
+    const was = screenBefore.get(tabId);
+    if (was && m.ready && m.screen && m.screen !== was) { res = 'next screen'; return true; }
+    if (/error|snag|complete this field|required|invalid|duplicate|can't|cannot|please (enter|select|choose)/i.test(txt)) { res = 'error shown'; return true; }
     return false;
-  }, timeoutMs, 300);
-  // a success toast usually appears right after the modal closes
-  if (res === 'modal closed') await poll(async () => /success|was (created|saved|deleted)/i.test(await collect()), 4000, 250);
-  await settle(tabId, 3000);
+  }, timeoutMs, 150);
+  const took = ((Date.now() - start) / 1000).toFixed(1);
+  // a success toast usually appears right after the modal closes; the end of a
+  // flow has none, so it is not waited for as long
+  if (res === 'modal closed') {
+    step(tabId, 'waiting for the toast');
+    const onlyFlow = dbg.get(tabId)?.attached && !commits(tabId, RECORD_URL).length && !commits(tabId, APEX_URL).length;
+    await poll(async () => /success|was (created|saved|deleted)/i.test(seen.join(' ')) || /success|was (created|saved|deleted)/i.test(await collect()), onlyFlow ? 1000 : 4000, 150);
+  }
+  if (res === 'still open') await settle(tabId, 3000); else await settleKnown(tabId);
   await collect();
-  return { result: `${res} after ${((Date.now() - start) / 1000).toFixed(1)}s`, toasts: seen };
+  return { result: `${res} after ${took}s`, toasts: seen, saved: await savedRecord(tabId) };
 }
 
 // After Save in a record page's inline edit: wait until the editor closes
@@ -1125,17 +1375,28 @@ async function awaitInlineOutcome(tabId, saveLoc, timeoutMs = 15_000) {
     return (a?.alerts || []).join(' ');
   };
   let res = 'still editing';
-  await poll(async () => {
+  let wasGone = false;
+  await pollWhileBusy(tabId, async () => {
     const txt = await collect();
+    const bad = await saveError(tabId);
+    if (bad) { res = 'error shown (still editing)'; if (!seen.includes(bad)) seen.push(bad); return true; }
     const s = await callFrame(tabId, saveLoc.frameId, 'optionState', saveLoc.params).catch(() => ({ gone: true }));
-    if (s.gone) { res = 'saved (inline edit closed)'; return true; }
+    const steady = s.gone && wasGone && !saving(tabId);
+    wasGone = s.gone;
+    if (steady) { res = 'saved (inline edit closed)'; return true; }
     if (/error|snag|complete this field|required|invalid|duplicate|can't|cannot|review the errors/i.test(txt)) { res = 'error shown (still editing)'; return true; }
     return false;
-  }, timeoutMs, 300);
-  if (res.startsWith('saved')) await poll(async () => /saved|success/i.test(await collect()), 3000, 250);
-  await settle(tabId, 2000);
+  }, timeoutMs, 150);
+  const took = ((Date.now() - start) / 1000).toFixed(1);
+  if (res.startsWith('saved')) {
+    step(tabId, 'waiting for the toast');
+    // often there is none: the server's answer is enough
+    const sure = await savedRecord(tabId);
+    await poll(async () => /saved|success/i.test(seen.join(' ')) || /saved|success/i.test(await collect()), sure ? 500 : 3000, 150);
+  }
+  if (res === 'still editing') await settle(tabId, 2000); else await settleKnown(tabId);
   await collect();
-  return { result: `${res} after ${((Date.now() - start) / 1000).toFixed(1)}s`, toasts: seen };
+  return { result: `${res} after ${took}s`, toasts: seen, saved: await savedRecord(tabId) };
 }
 
 // Click a located element. Trusted CDP click at its coordinates when possible,
@@ -1241,6 +1502,82 @@ async function poll(fn, timeoutMs, everyMs = 200) {
     if (v || Date.now() - start > timeoutMs) return v;
     await sleep(everyMs);
   }
+}
+// Salesforce is still working: a spinner on screen, or a request running.
+const spinning = (tabId) => callFrame(tabId, 0, 'busy').catch(() => false);
+// poll(), but a slow save or flow is not a failure: what Salesforce is doing
+// decides, not the clock. Past timeoutMs it keeps watching while a save request
+// is unanswered or a spinner is on screen. A spinner with no network activity
+// for STALL_MS is stuck; BUSY_MAX_MS (for the whole command) is the limit.
+const BUSY_MAX_MS = 180_000;
+const STALL_MS = 60_000;
+// requests that commit something (Aura puts the action names in the URL)
+const COMMIT_URL = /saveRecord|updateRecord|createRecord|deleteRecord|quickAction|flowRuntime|navigateFlow|startFlow|\/ui-api\/records/i;
+// Apex from a component may save too: waited for, but its errors are left to the
+// page (an Apex read that fails must not fail the step).
+const APEX_URL = /ApexAction/i;
+// those of COMMIT_URL that save a record (a toast follows)
+const RECORD_URL = /saveRecord|updateRecord|createRecord|deleteRecord|quickAction|\/ui-api\/records/i;
+function commits(tabId, url = COMMIT_URL) {
+  const d = dbg.get(tabId);
+  const since = runs.get(tabId)?.netSeq ?? Infinity; // only this command's
+  return d ? [...d.network.values()].filter((r) => r.seq > since && /^(POST|PATCH|DELETE)$/.test(r.method) && url.test(r.url)) : [];
+}
+const saving = (tabId) => commits(tabId).some((r) => !r.done && !r.canceled);
+// The record in the server's answer to a save ({ object, id }), or null. The
+// outermost one: the answer also holds related records (owner, parent).
+function recordIn(raw) {
+  let level;
+  try { level = [JSON.parse(raw.slice(raw.indexOf('{')))]; } catch { return null; }
+  for (let depth = 0; level.length && depth < 8; depth++) {
+    const hit = level.find((o) => typeof o.apiName === 'string' && /^[a-zA-Z0-9]{18}$/.test(o.id || ''));
+    if (hit) return { object: hit.apiName, id: hit.id };
+    level = level.flatMap((o) => Object.values(o).filter((v) => v && typeof v === 'object'));
+  }
+  return null;
+}
+async function savedRecord(tabId) {
+  await saveError(tabId); // reads answers not read yet
+  return commits(tabId, RECORD_URL).map((r) => r.saved).filter(Boolean).pop();
+}
+// The error in Salesforce's answer to this command's save, or ''. Known as soon
+// as the server replies, whatever the spinner does.
+async function saveError(tabId) {
+  for (const r of commits(tabId)) {
+    if (!r.done || r.canceled) continue;
+    if (r.error === undefined) {
+      const body = await cdp(tabId, 'Network.getResponseBody', { requestId: r.id }, 5000).catch(() => null);
+      const raw = body && !body.base64Encoded ? String(body.body).slice(0, 2_000_000) : '';
+      const bad = r.ok === false || /FIELD_CUSTOM_VALIDATION_EXCEPTION|"errorCode"|"state"\s*:\s*"ERROR"|"isUserDefinedException"/.test(raw);
+      r.error = bad ? (/"message"\s*:\s*"((?:[^"\\]|\\.){1,400})"/.exec(raw)?.[1] || `the save request failed (${r.status || r.errorText})`).replace(/\\(["\\/'])/g, '$1') : '';
+      if (!bad && RECORD_URL.test(r.url)) r.saved = recordIn(raw);
+    }
+    if (r.error) return r.error;
+  }
+  return '';
+}
+async function pollWhileBusy(tabId, fn, timeoutMs, everyMs = 300) {
+  const began = runs.get(tabId)?.started ?? Date.now();
+  let v = await poll(fn, timeoutMs, everyMs);
+  let active = Date.now(); // last sign that something is happening
+  for (let idle = 0; !v;) {
+    const waited = Date.now() - began;
+    const saving = [...commits(tabId), ...commits(tabId, APEX_URL)].some((r) => !r.done);
+    const spinner = await spinning(tabId);
+    // other requests count only at first (Salesforce polls on its own)
+    idle = saving || spinner || (waited < 20_000 && netBusy(tabId)) ? 0 : idle + 1;
+    if (idle >= 2) break; // nothing is running: the result is real
+    const d = dbg.get(tabId);
+    if (!d?.attached || saving || netBusy(tabId)) active = Date.now();
+    else active = Math.max(active, d.lastNet || 0);
+    const stuck = Date.now() - active >= STALL_MS;
+    if (!idle && (stuck || waited >= BUSY_MAX_MS)) {
+      throw new Error(`unresponsive: Salesforce still busy after ${sec(waited)} (${stuck ? `spinner on screen and no network activity for ${sec(STALL_MS)}` : saving ? 'the save request has no answer' : 'spinner still on screen'})`);
+    }
+    step(tabId, `Salesforce still working (${Math.round(waited / 1000)}s${saving ? ', waiting for the server' : ''})`);
+    v = await poll(fn, 2000, everyMs);
+  }
+  return v;
 }
 const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 function pickOption(options, value) {
@@ -1470,7 +1807,7 @@ async function revealRecordFields(tabId, found) {
   if (det && (await callFrame(tabId, det.frameId, 'optionState', det.params).catch(() => ({})))?.selected !== 'true') {
     step(tabId, 'opening the Details tab');
     await clickLoc(tabId, det).catch(() => {});
-    await settle(tabId, 3000);
+    if (!(await poll(found, 3000, 200))) await settle(tabId, 3000);
     done.push('opened the Details tab');
   }
   return done;
@@ -1478,10 +1815,12 @@ async function revealRecordFields(tabId, found) {
 async function fillFieldInner(tabId, spec) {
   const { label } = spec;
   let revealed;
-  let loc = await locateField(tabId, label, spec).catch(async (e) => {
+  // on a record page the field may be on a tab that is not open: look there soon
+  const onRecord = spec.scope !== 'modal' && spec.timeoutMs == null && /\/lightning\/r\//.test((await chrome.tabs.get(tabId)).url || '') && !(await currentModal(tabId));
+  let loc = await locateField(tabId, label, onRecord ? { ...spec, timeoutMs: 1200 } : spec).catch(async (e) => {
     if (!/^no form field labelled/.test(e.message) || spec.scope === 'modal') throw e;
     revealed = await revealRecordFields(tabId, () => locateFieldOnce(tabId, label, spec).then(() => true, () => false));
-    if (!revealed.length) throw e;
+    if (!revealed.length) { if (onRecord) return locateField(tabId, label, spec); throw e; }
     return locateField(tabId, label, { ...spec, timeoutMs: 3000 }).catch((e2) => { e2.message += ` (after: ${revealed.join(', ')})`; throw e2; });
   });
   const ambiguous = fieldAmbiguity(loc.field, label);
@@ -1550,7 +1889,7 @@ async function fillFieldKind(tabId, spec, loc) {
     case 'radio':
     case 'radiogroup': {
       const opts = loc.field.options || [{ ref: loc.field.ref, name: loc.field.name }];
-      const opt = pickOption(opts, value);
+      const opt = pickOption(opts, value) || (opts.length === 1 && asBool(value) ? opts[0] : null);
       if (!opt) throw new Error(`"${label}": no radio option "${value}". Options: ${opts.map((o) => o.name).join(' | ')}`);
       await clickLoc(tabId, locFromRef(opt.ref, { role: 'radio', name: opt.name, ref: opt.ref }));
       break;
@@ -1616,7 +1955,8 @@ async function fillFieldKind(tabId, spec, loc) {
     default:
       throw new Error(`"${label}": unsupported field kind ${kind}`);
   }
-  await settle(tabId, 1500);
+  // typed text loads nothing; a choice may load dependent fields
+  if (kind === 'text' && !loc.field.dateLike) await sleep(100); else await settle(tabId, 1500);
   const after = await locateField(tabId, loc.field.fieldLabel || label, { ...spec, exact: !!loc.field.fieldLabel, index: undefined, inline: false, skip: usedSkip, timeoutMs: 1000 }).catch(() => null);
   return { label, kind: kind === 'pill' ? 'lookup' : kind, value: after?.field.kind === 'checkbox' ? after.field.checked : after?.field.value };
 }
@@ -1631,7 +1971,7 @@ async function fillFieldKind(tabId, spec, loc) {
 // highlighted element, typed or pasted the text, changed the value, Stop) as a runtime message;
 // only real clicks of the user count (isTrusted, checked in content.js).
 const guides = new Map(); // tabId -> { id, frameId, url, at, events: [{type, at, url}] }
-const GUIDE_END = new Set(['clicked', 'pasted', 'entered', 'typed', 'changed', 'stopped', 'gone', 'navigated', 'closed']);
+const GUIDE_END = new Set(['clicked', 'pasted', 'entered', 'typed', 'changed', 'stopped', 'gone', 'navigated', 'closed', 'unsaved']);
 const saveGuides = () => chrome.storage.session.set({ guides: Object.fromEntries(guides) }).catch(() => {});
 chrome.storage.session.get('guides').then(({ guides: g }) => { for (const [k, v] of Object.entries(g || {})) guides.set(Number(k), v); }, () => {});
 async function clearGuide(tabId) {
@@ -1654,6 +1994,7 @@ const GUIDE_SAYS = {
   gone: 'The highlighted element went away (the page changed). Read the page again before the next step.',
   navigated: 'The page changed: the user went somewhere else. Read the page before the next step.',
   closed: 'The user closed the tab.',
+  unsaved: 'The picture of this step was not saved, so the highlight was removed and the user could not act. Show it again.',
 };
 function guideAnswer(g, tab) {
   const last = g.events.filter((e) => GUIDE_END.has(e.type)).pop();
@@ -1664,6 +2005,7 @@ function guideAnswer(g, tab) {
   };
 }
 // Wait for the user's answer to the tab's highlight (or a page change).
+const guideWake = new Map(); // tabId -> function: the user answered
 async function waitGuide(tabId, waitMs) {
   const g = guides.get(tabId);
   if (!g) return { user: 'none', says: 'No highlight is shown on this tab: show one first (browser_highlight).' };
@@ -1676,34 +2018,47 @@ async function waitGuide(tabId, waitMs) {
       saveGuides();
       return guideAnswer(g, null);
     }
-    if (g.events.some((e) => GUIDE_END.has(e.type))) return guideAnswer(g, tab);
+    if (g.events.some((e) => GUIDE_END.has(e.type))) return guideAnswer(g, await afterUser(tabId, g, tab));
     if (tab.url && g.url && tab.url !== g.url) {
       g.events.push({ type: 'navigated', at: Date.now(), url: tab.url });
       saveGuides();
-      return guideAnswer(g, tab);
+      return guideAnswer(g, await afterUser(tabId, g, tab));
     }
     if (Date.now() >= deadline) {
       return { user: 'waiting', says: 'No answer yet; the highlight stays on the page. Wait again (action=wait), or change it.', ...(g.events.some((e) => e.type === 'copied') ? { copied: true } : {}) };
     }
     step(tabId, 'waiting for the user');
-    await sleep(250);
+    await new Promise((r) => { const t = setTimeout(r, 250); guideWake.set(tabId, () => { clearTimeout(t); r(); }); });
+    guideWake.delete(tabId);
   }
+}
+// The user clicked or typed: the page gets the same wait as after an agent's
+// click, so what is read next is there.
+async function afterUser(tabId, g, tab) {
+  const last = g.events[g.events.length - 1]?.type;
+  const r = runs.get(tabId);
+  if (!r || !/^(clicked|entered|typed|changed|pasted|navigated)$/.test(last)) return tab;
+  r.netSeq = Math.min(g.netSeq ?? 0, r.netSeq); // what the user started may be older than this call
+  await settle(tabId, 3000).catch((e) => { if (e instanceof Cancelled || e instanceof TabBlocked) throw e; });
+  return (await chrome.tabs.get(tabId).catch(() => null)) || tab;
 }
 // The page's answer (content.js). Only from the frame of a controlled tab
 // that shows that very highlight.
-const FROM_PAGE = new Set(['clicked', 'entered', 'typed', 'changed', 'stopped', 'gone', 'copied', 'paste']);
+const FROM_PAGE = new Set(['clicked', 'entered', 'typed', 'changed', 'stopped', 'gone', 'copied', 'paste', 'unsaved']);
 async function onGuideEvent(msg, sender) {
   const tabId = sender.tab?.id;
   const g = tabId != null && S.controlled[tabId] ? guides.get(tabId) : null;
   if (!g || msg.id !== g.id || sender.frameId !== g.frameId) return { ok: false, error: 'This highlight is no longer active.' };
   const type = String(msg.type || '');
   if (!FROM_PAGE.has(type) || g.events.length >= 50) return { ok: false };
+  if (g.locked && !/^(stopped|gone|unsaved)$/.test(type)) return { ok: false, error: 'One moment: saving a picture of this step.' };
   let out = { ok: true };
   if (type === 'paste') out = await guidePaste(tabId, g);
   const event = type === 'paste' ? (out.ok ? 'pasted' : null) : type;
   if (event) {
     g.events.push({ type: event, at: Date.now(), url: sender.tab.url });
     saveGuides();
+    guideWake.get(tabId)?.();
   }
   // the user's answer goes to the traffic log (no page content)
   send({ type: 'popup-action', cmd: 'guidedAnswer', args: { tabId, answer: type }, ok: out.ok, error: out.error });
@@ -1725,6 +2080,32 @@ async function guidePaste(tabId, g) {
   return { ok: true };
 }
 
+async function openIn(tab, p, url, lane) {
+  await controlTab(tab.id, 'claude', lane.id);
+  await addToGroup(tab, lane.id).catch(() => {});
+  const before = await marks(tab.id);
+  // Attach before navigating so console/network are captured from the start.
+  const hasCdp = await canCdp(tab.id);
+  if (url !== 'about:blank') {
+    step(tab.id, 'navigating');
+    if (hasCdp) {
+      const r = await cdp(tab.id, 'Page.navigate', { url }, 60_000);
+      if (r.errorText) throw new Error(`navigation failed: ${r.errorText}`);
+    } else {
+      await chrome.tabs.update(tab.id, { url });
+    }
+    await pageLoaded(tab.id);
+    const now = (await chrome.tabs.get(tab.id)).url;
+    if (!siteCheckFor(tab.id, now).allowed) throw new SiteBlocked(`opened tab ${tab.id}, but it was redirected: ${siteRefusal(now, siteCheckFor(tab.id, now).reason)}`);
+    if (!(await nextReady(tab.id, p.__next))) await settle(tab.id, 8000, { quietMs: 400 });
+  }
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  const narrow = win && win.width < MIN_WIDTH && SitePolicy.orgInfo(url)
+    ? `the window is ${win.width}px wide, so Lightning hides buttons and tabs in "More" menus. ${tab.windowId === lane.windowId ? 'Widen it with browser_window width: 1400.' : 'It is the user\'s own window: do not resize or maximize it; if the width matters, use browser_open where: "window".'}`
+    : null;
+  return { ...(await pageReport(tab.id, before)), cdp: hasCdp ? 'attached' : `unavailable: ${dbgRec(tab.id).cdpUnavailable}`, ...(narrow ? { windowNote: narrow } : {}) };
+}
+
 const commands = {
   async status(p = {}) {
     await ready;
@@ -1732,6 +2113,7 @@ const commands = {
     return {
       browser: browserName(), version: chrome.runtime.getManifest().version, paused: S.paused,
       openMode: S.openMode, session: lane.label, controlledTabs: ownTabs(lane.id), lastTabId: lane.lastTabId,
+      ...(debuggerNote(lane.lastTabId) ? { debugger: debuggerNote(lane.lastTabId) } : {}),
       ...(lane.agent ? { brief: lane.brief || 'none yet (needed before writes: browser_brief)', mode: lane.mode || { mode: 'explore' } } : {}),
       sessions: Object.values(S.lanes).map((l) => ({
         session: l.label, you: l.id === lane.id, tabs: ownTabs(l.id).length, busy: laneBusy(l.id),
@@ -1869,7 +2251,7 @@ const commands = {
     }
     lane.mode = m;
     await saveSession();
-    const note = { plan: 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.', guided: 'Guided mode: the user does every click; show them where with browser_highlight. Only the user can turn it off.', free: 'Free walk (on).' }[m.mode] || 'Explore mode.';
+    const note = { plan: 'Plan mode: only planned steps act on the page (browser_plan action=run); reading stays allowed.', guided: 'Guided mode: the user does every click; show them where with browser_highlight. Only the user can turn it off.', free: 'Free walk (on).' }[m.mode] || 'SF mode.';
     return { mode: m.mode, note };
   },
 
@@ -1881,6 +2263,7 @@ const commands = {
 
   async open(p) {
     let { url = 'about:blank', where } = p;
+    const t0 = Date.now();
     await ready;
     if (S.paused) throw new Error('SF Test Bridge is paused by the user.');
     const lane = laneOf(p);
@@ -1897,30 +2280,21 @@ const commands = {
       if (winOk) tab = await chrome.tabs.create({ windowId: lane.windowId, url: 'about:blank', active: true });
       else {
         const w = await chrome.windows.create({ url: 'about:blank', focused: true, type: 'normal' });
+        await widenWindow(w);
         lane.windowId = w.id;
         tab = w.tabs[0];
       }
     } else {
       tab = await chrome.tabs.create({ url: 'about:blank', active: true });
     }
-    await controlTab(tab.id, 'claude', lane.id);
-    await addToGroup(tab, lane.id).catch(() => {});
-    const before = await marks(tab.id);
-    // Attach before navigating so console/network are captured from the start.
-    const hasCdp = await canCdp(tab.id);
-    if (url !== 'about:blank') {
-      if (hasCdp) {
-        const r = await cdp(tab.id, 'Page.navigate', { url }, 30_000);
-        if (r.errorText) throw new Error(`navigation failed: ${r.errorText}`);
-      } else {
-        await chrome.tabs.update(tab.id, { url });
-      }
-      await waitForLoad(tab.id);
-      const now = (await chrome.tabs.get(tab.id)).url;
-      if (!siteCheckFor(tab.id, now).allowed) throw new SiteBlocked(`opened tab ${tab.id}, but it was redirected: ${siteRefusal(now, siteCheckFor(tab.id, now).reason)}`);
-      await waitIdle(tab.id, { timeoutMs: 8000 });
-    }
-    return { ...(await pageReport(tab.id, before)), cdp: hasCdp ? 'attached' : `unavailable: ${dbgRec(tab.id).cdpUnavailable}` };
+    // tracked like the other commands, so the log can say where the time went
+    const run = { id: ++runSeq, method: 'open', netSeq: 0, step: 'opening the tab', stepAt: t0, started: t0, cancelled: null, phases: {} };
+    runs.set(tab.id, run);
+    try {
+      const r = await openIn(tab, p, url, lane);
+      endPhase(run);
+      return { ...r, __ms: { total: Date.now() - t0, ...run.phases } };
+    } finally { if (runs.get(tab.id) === run) runs.delete(tab.id); }
   },
 
   // Closing the last tab of a window closes the window too, which has cost
@@ -1933,9 +2307,10 @@ const commands = {
       const blank = await chrome.tabs.create({ windowId: tab.windowId, url: 'about:blank', active: true });
       kept = blank.id;
     }
-    await releaseTab(tab.id);
-    await chrome.tabs.remove(tab.id);
-    return { closed: tab.id, ...(kept ? { note: `it was the last tab in its window; opened a blank tab (${kept}) first so the window stays open` } : {}) };
+    const { closed, unsaved } = await removeTab(tab.id, { discard: !isGuided(laneOf(p)) });
+    if (!closed) throw new Error(`tab ${tab.id} is still open: ${unsaved ? 'the user has unsaved changes in it, so it was left to them' : 'the browser asks something there (for example "Leave site?"); ask the user to answer it'}. It is no longer controlled by this session.`);
+    const notes = [unsaved && 'the page had unsaved changes; they were discarded', kept && `it was the last tab in its window; opened a blank tab (${kept}) first so the window stays open`].filter(Boolean);
+    return { closed: tab.id, ...(notes.length ? { note: notes.join('; ') } : {}) };
   },
 
   // onBeforeUnload: what to do when the page asks "Leave site? Changes you
@@ -1996,11 +2371,10 @@ const commands = {
       await sleep(100);
     }
     if (navErr) throw navErr;
-    step(tab.id, 'waiting for the page to load');
-    await waitForLoad(tab.id, p.timeoutMs || 30_000);
+    await pageLoaded(tab.id, p.timeoutMs || 30_000);
     if (await answer()) return { note, ...(await pageReport(tab.id, before)) };
-    step(tab.id, 'waiting for network idle');
-    await waitIdle(tab.id, { timeoutMs: 8000 });
+    if (await nextReady(tab.id, p.__next)) return { ...(note ? { note } : {}), ...(await pageReport(tab.id, before)) };
+    await settle(tab.id, 8000, { quietMs: 400 });
     return { ...(note ? { note } : {}), ...(await pageReport(tab.id, before)) };
   },
 
@@ -2021,7 +2395,7 @@ const commands = {
   async snapshot(p) {
     const tab = await tabFor(p);
     if (p.loadAll) await loadAllContent(tab.id);
-    const maxChars = p.maxChars || 40_000;
+    const maxChars = p.maxChars || 20_000;
     let budget = maxChars;
     const parts = [`Page: ${tab.title}`, `URL: ${tab.url}`, `Tab: ${tab.id}`];
     const d = dbg.get(tab.id);
@@ -2069,9 +2443,10 @@ const commands = {
     const name = String(loc.el.name || '').trim();
     if (COMMIT_BUTTON.test(name) || WRITE_CLICK.test(name)) requireWrite(p, `clicking "${name}"`, DESTRUCTIVE.exec(name)?.[1] || null);
     const before = await marks(tab.id);
-    const modalBefore = COMMIT_BUTTON.test(loc.el.name || '') ? await currentModal(tab.id) : null;
+    const open = await currentModal(tab.id);
+    const modalBefore = COMMIT_BUTTON.test(loc.el.name || '') ? open : null;
     const { how, note } = await clickLoc(tab.id, loc, p);
-    await settle(tab.id, p.waitMs ?? 3000);
+    if (!modalBefore) await settle(tab.id, p.waitMs ?? 3000, { hold: 250, leave: /^(cancel|close|discard)\b/i.test(name) ? open : null });
     const outcome = modalBefore ? await awaitOutcome(tab.id, modalBefore) : undefined;
     return withToasts({ clicked: describeEl(loc.el), via, how, note, ambiguous: ambiguity(loc.el, p), outcome: outcome?.result, ...(await pageReport(tab.id, before)) }, outcome);
   },
@@ -2081,7 +2456,8 @@ const commands = {
   async fill(p) {
     const tab = await tabFor(p);
     const before = await marks(tab.id);
-    const specs = p.fields?.length ? p.fields : [{ label: p.label, value: p.value }];
+    // no fields but a submit: just the button (a required field left empty)
+    const specs = p.fields?.length ? p.fields : p.submit && !p.label ? [] : [{ label: p.label, value: p.value }];
     const results = [];
     for (const f of specs) {
       if (!f.label) throw new Error('each field needs a label');
@@ -2100,9 +2476,9 @@ const commands = {
         .catch(() => locate(tab.id, { text: p.submit, role: ['button', 'link', 'clickable'], scope: p.scope || 'auto' }));
       const modalBefore = await currentModal(tab.id);
       submitted = { button: describeEl(loc.el), ...(await clickLoc(tab.id, loc)) };
-      await settle(tab.id, 6000);
       if (modalBefore) submitted.outcome = await awaitOutcome(tab.id, modalBefore);
       else if (inline || /^save\b/i.test(loc.el.name || '')) submitted.outcome = await awaitInlineOutcome(tab.id, loc);
+      else await settle(tab.id, 6000);
     }
     const out = { fields: results, submitted, ...(await pageReport(tab.id, before)) };
     if (inline && (!p.submit || !submitted)) out.note = 'inline edit is still open with unsaved changes: click Save or Cancel (or fill with submit "Save"); leaving the page now asks "Leave site?"';
@@ -2117,7 +2493,18 @@ const commands = {
     const label = p.label;
     const roles = ['button', 'menuitem', 'link'];
     const tryFind = (scope, exact, timeoutMs = 0) => locate(tab.id, { text: label, exact, role: roles, scope, timeoutMs, scrollToFind: false }).catch(() => null);
-    let loc = (await tryFind('header', true, 3000)) || (await tryFind('header', false));
+    // in a narrow header most actions are in the overflow menu: once that button
+    // is there, a label not shown beside it will not appear any more
+    let seenMore = 0;
+    let loc = await poll(async () => {
+      const x = await tryFind('header', true);
+      if (x) return x;
+      const more = await locateOnce(tab.id, { text: 'Show more actions', role: ['button'], scope: 'header' }).catch(() => null);
+      seenMore = more ? seenMore + 1 : 0;
+      return seenMore >= 3 ? 'menu' : null;
+    }, 3000, 150);
+    if (loc === 'menu') loc = null;
+    loc = loc || (await tryFind('header', false));
     let via = 'highlights panel';
     if (!loc) {
       const more = await locate(tab.id, { text: 'Show more actions', role: ['button'], scope: 'header', timeoutMs: 1000 })
@@ -2247,8 +2634,10 @@ const commands = {
       }
       step(tab.id, 'waiting for the stage change');
       let res = 'no change';
-      await poll(async () => {
+      await pollWhileBusy(tab.id, async () => {
         const a = await collect();
+        const bad = await saveError(tab.id);
+        if (bad) { res = 'error shown'; if (!seen.includes(bad)) seen.push(bad); return true; }
         const x = await read();
         if (x) st = x;
         if (x && x.current !== from) { res = `stage changed: ${from} -> ${x.current}`; return true; }
@@ -2311,16 +2700,34 @@ const commands = {
   // Options of a dropdown/combobox (opens it first if needed).
   async options(p) {
     const tab = await tabFor(p);
-    const loc = p.label ? await locateField(tab.id, p.label, p) : await locate(tab.id, p);
-    let r = await callFrame(tab.id, loc.frameId, 'listOptions', loc.params);
-    if (!r.open || !r.options.length) {
-      await clickLoc(tab.id, loc);
-      r = (await poll(async () => {
-        const x = await callFrame(tab.id, loc.frameId, 'listOptions', loc.params);
-        return x.open && x.options.length ? x : null;
-      }, 4000)) || r;
+    const read = async (loc) => {
+      const list = () => callFrame(tab.id, loc.frameId, 'listOptions', { ...loc.params, strict: true });
+      let r = await list();
+      const wasOpen = r.open && r.options.length > 0;
+      if (!wasOpen) {
+        await clickLoc(tab.id, loc);
+        r = (await poll(async () => { const x = await list(); return x.open && x.options.length ? x : null; }, 4000)) || r;
+      }
+      // Close what was opened here. Escape only while it is open: otherwise it would close the form.
+      if (!wasOpen && !p.keepOpen && (await list().catch(() => ({}))).open) {
+        await pressKey(tab.id, 'Escape').catch(() => {});
+        await poll(async () => !(await list()).open, 1000);
+      }
+      const open = (await list().catch(() => r)).open;
+      if (!wasOpen && !open) listRead.add(tab.id);
+      return { field: describeEl(loc.el), open, options: r.options };
+    };
+    if (!Array.isArray(p.labels)) return read(p.label ? await locateField(tab.id, p.label, p) : await locate(tab.id, p));
+    const fields = [];
+    for (const label of p.labels.slice(0, 30)) {
+      try {
+        fields.push({ label, ...(await read(await locateField(tab.id, label, { ...p, timeoutMs: fields.some((f) => f.options) ? 500 : 5000 }))) });
+      } catch (e) {
+        if (e instanceof Cancelled || e instanceof TabBlocked) throw e;
+        fields.push({ label, error: e.message });
+      }
     }
-    return { field: describeEl(loc.el), open: r.open, options: r.options };
+    return { fields };
   },
 
   async hover(p) {
@@ -2328,7 +2735,7 @@ const commands = {
     const loc = await locate(tab.id, p);
     const pt = await pointOf(tab.id, loc);
     await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, 5000);
-    await settle(tab.id, 1500);
+    await settle(tab.id, 1500, { hold: 500 });
     return { hovered: describeEl(loc.el), covered: pt.covered ? pt.coveredBy : undefined };
   },
 
@@ -2345,7 +2752,7 @@ const commands = {
       if (how === 'trusted' || await canCdp(tab.id)) await pressKey(tab.id, 'Enter');
       else throw new Error('submit needs the debugger (CDP), which is unavailable on this tab');
     }
-    await settle(tab.id, p.submit ? 5000 : 1500);
+    await settle(tab.id, p.submit ? 5000 : 1500, { hold: 500 });
     const after = await callFrame(tab.id, loc.frameId, 'value', loc.params).catch(() => null);
     return { typedInto: describeEl(loc.el), how, value: after?.value, ...(await pageReport(tab.id, before)) };
   },
@@ -2362,6 +2769,9 @@ const commands = {
 
   async key(p) {
     const tab = await tabFor(p);
+    // "Escape" right after browser_options: the dropdown is closed already, and
+    // the key would close the form instead.
+    if (p.key === 'Escape' && listRead.delete(tab.id)) return { pressed: 'nothing: browser_options had already closed the dropdown (Escape would have closed the form; press it again if you want that)' };
     const before = await marks(tab.id);
     if (p.ref || p.selector || p.text) {
       const loc = await locate(tab.id, p);
@@ -2393,21 +2803,37 @@ const commands = {
   async evidenceShot(p) {
     const tab = await tabFor(p);
     step(tab.id, 'capturing evidence');
+    if (p.guide) { // guided mode: the highlight itself is the annotation
+      const g = guides.get(tab.id);
+      const at = g?.id === p.guide && await callFrame(tab.id, g.frameId, 'guideReady', { id: g.id });
+      if (!at?.ready) throw new Error('the highlight is not on the page any more');
+    }
     const boxes = [];
-    const lt = lastTarget.get(tab.id);
+    const lt = p.guide ? null : lastTarget.get(tab.id);
     if (p.target !== false && lt && Date.now() - lt.at < (p.targetMaxAgeMs ?? 180_000)) {
       const r = await callFrame(tab.id, lt.loc.frameId, 'rect', lt.loc.params).catch(() => null);
       if (r && r.width > 0 && r.height > 0) boxes.push({ x: r.x, y: r.y, width: r.width, height: r.height, kind: 'target', label: p.targetLabel || lt.label });
     }
     const format = p.format === 'png' ? 'png' : 'jpeg';
     try {
-      const marked = await callFrame(tab.id, 0, 'markup', { boxes, caption: p.caption || '', status: p.status || '', messages: p.messages !== false, scrollToMessage: !!p.detail });
-      await sleep(80); // let the overlay paint
-      const shot = await cdp(tab.id, 'Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: p.quality || 70 } : {}), optimizeForSpeed: true }, 15_000);
+      const marked = p.guide ? null : await callFrame(tab.id, 0, 'markup', { boxes, caption: p.caption || '', status: p.status || '', messages: p.messages !== false, scrollToMessage: !!p.detail });
+      if (!p.guide) await sleep(80); // let the overlay paint
+      let shot;
+      try {
+        shot = await cdp(tab.id, 'Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: p.quality || 70 } : {}), optimizeForSpeed: true }, 15_000);
+      } catch {
+        // Chrome can cut the debugger off (another extension's frame on the page):
+        // capture the visible tab instead, as browser_screenshot does.
+        if (!tab.active) await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true, state: 'normal' });
+        await sleep(400);
+        const url = await chrome.tabs.captureVisibleTab(tab.windowId, { format, ...(format === 'jpeg' ? { quality: p.quality || 70 } : {}) });
+        shot = { data: url.split(',')[1] };
+      }
       const cur = await chrome.tabs.get(tab.id).catch(() => tab);
       return { image: shot.data, mimeType: `image/${format}`, url: cur.url, title: cur.title, marked };
     } finally {
-      await callFrame(tab.id, 0, 'unmarkup').catch(() => {});
+      if (!p.guide) await callFrame(tab.id, 0, 'unmarkup').catch(() => {});
     }
   },
 
@@ -2444,6 +2870,9 @@ const commands = {
   async getText(p) {
     const tab = await tabFor(p);
     if (p.loadAll) await loadAllContent(tab.id);
+    if ((p.scope === 'modal' || p.scope === 'header') && !(p.ref || p.selector || p.text)) {
+      return callFrame(tab.id, 0, 'text', { scope: p.scope, maxChars: p.maxChars });
+    }
     if (p.ref || p.selector || p.text) {
       const loc = await locate(tab.id, p);
       step(tab.id, `reading text of ${describeEl(loc.el)}`);
@@ -2489,17 +2918,16 @@ const commands = {
       if (p.networkIdle && !(await waitIdle(tab.id, { quietMs: 500, timeoutMs: 1000 }))) return false;
       return true;
     };
-    while (Date.now() - start < timeoutMs) {
-      if (await check()) return { ok: true, waitedMs: Date.now() - start, ...(await pageReport(tab.id, null)) };
-      if (dbg.get(tab.id)?.dialog) break;
-      await sleep(300);
-    }
+    const conditional = !!(p.text || p.textGone || p.option || p.selector || p.selectorGone || p.urlIncludes);
+    const done = async () => (dbg.get(tab.id)?.dialog ? 'dialog' : (await check()) && 'ok');
+    const end = conditional ? await pollWhileBusy(tab.id, done, timeoutMs) : await poll(done, timeoutMs, 300);
+    if (end === 'ok') return { ok: true, waitedMs: Date.now() - start, ...(await pageReport(tab.id, null)) };
     if (!p.text && !p.textGone && !p.option && !p.selector && !p.selectorGone && !p.urlIncludes && !p.networkIdle) {
       return { ok: true, waitedMs: timeoutMs }; // plain sleep
     }
     const shown = Object.fromEntries(Object.entries(p).filter(([k]) => !k.startsWith('__') && k !== 'tabId'));
     const staleNote = staleOnly ? ` (the text is on screen only in an old alert left from an earlier action, not one this action produced; pass allowStale: true to accept it)` : '';
-    throw new Error(`condition not met within ${timeoutMs}ms: ${JSON.stringify(shown)}${staleNote}${dialogNote(tab.id)}`);
+    throw new Error(`condition not met within ${Math.max(timeoutMs, Date.now() - start)}ms: ${JSON.stringify(shown)}${staleNote}${dialogNote(tab.id)}`);
   },
 
   // Close visible toasts and the record edit error popover before an action,
@@ -2520,7 +2948,8 @@ const commands = {
   // Network position, taken by browser_steps before an action.
   async netMark(p) {
     const tab = await tabFor(p);
-    return { tabId: tab.id, netSeq: dbg.get(tab.id)?.netSeq || 0, captured: !!dbg.get(tab.id)?.attached };
+    if (!dbg.get(tab.id)?.attached) await canCdp(tab.id);
+    return { tabId: tab.id, netSeq: dbg.get(tab.id)?.netSeq || 0, captured: !!dbg.get(tab.id)?.attached, ...(dbg.get(tab.id)?.attached ? {} : { note: debuggerNote(tab.id) }) };
   },
 
   // Error messages the server returned to save requests sent after sinceSeq
@@ -2606,7 +3035,8 @@ const commands = {
     if (p.pattern) { const re = new RegExp(p.pattern, 'i'); items = items.filter((c) => re.test(c.text)); }
     const out = items.slice(-(p.limit || 50)).map((c) => ({ level: c.level, text: c.text, source: c.source, time: new Date(c.time).toISOString() }));
     if (p.clear) d.console = [];
-    return { tabId: tab.id, count: out.length, captured: d.attached, entries: out };
+    const note = debuggerNote(tab.id);
+    return { tabId: tab.id, count: out.length, captured: d.attached, ...(note ? { note } : {}), entries: out };
   },
 
   async network(p) {
@@ -2617,6 +3047,7 @@ const commands = {
       const text = body.base64Encoded ? `[base64, ${body.body.length} chars]` : body.body;
       return { requestId: p.requestId, body: text.slice(0, p.maxChars || 20_000), truncated: text.length > (p.maxChars || 20_000) };
     }
+    if (!d.attached) await canCdp(tab.id);
     let items = [...d.network.values()];
     if (p.failedOnly) items = items.filter((r) => r.ok === false && !r.canceled);
     if (p.pattern) { const re = new RegExp(p.pattern, 'i'); items = items.filter((r) => re.test(r.url)); }
@@ -2626,7 +3057,8 @@ const commands = {
       type: r.type, url: r.url.length > 300 ? r.url.slice(0, 300) + '…' : r.url, ms: r.durationMs,
     }));
     if (p.clear) { d.network.clear(); }
-    return { tabId: tab.id, count: out.length, captured: d.attached, requests: out };
+    const note = debuggerNote(tab.id);
+    return { tabId: tab.id, count: out.length, captured: d.attached, ...(note ? { note } : {}), requests: out };
   },
 
   async dialog(p) {
@@ -2669,11 +3101,20 @@ const commands = {
   //   show: target (ref / text / selector / jsPath ...), title, reason, text,
   //         submit (Paste & search presses Enter; default true), step, also
   //         ([{target..., note}] more marks, same frame), dim, waitMs
+  // __save (set by the server only): the element takes no click until the
+  // server has saved a picture of the step and calls action=unlock.
   async highlight(p) {
     const tab = await tabFor(p);
     const action = p.action || 'show';
     if (action === 'clear') return { cleared: await clearGuide(tab.id), tabId: tab.id };
     if (action === 'wait') return { tabId: tab.id, ...(await waitGuide(tab.id, p.waitMs ?? 60_000)) };
+    if (action === 'unlock') {
+      const g = guides.get(tab.id);
+      if (!g || g.id !== p.__saved) return { unlocked: false };
+      const r = await callFrame(tab.id, g.frameId, 'guideUnlock', { id: g.id });
+      if (r.unlocked) { g.locked = false; g.at = Date.now(); saveGuides(); }
+      return r;
+    }
     if (action !== 'show') throw new Error('action must be show, wait or clear');
     const title = String(p.title || '').trim();
     if (!title) throw new Error('title is required: what the user should do, in a few words, e.g. "Click Setup"');
@@ -2685,16 +3126,20 @@ const commands = {
       if (l && l.frameId === loc.frameId) also.push({ ref: l.params.ref, note: String(a.note || '').slice(0, 80) });
       else skipped.push(`${describeTarget(a)}: ${l ? 'in another frame' : 'not found'}`);
     }
+    // the user may have answered the one before without the agent asking
+    const last = guides.get(tab.id);
+    if (last && !last.events.some((e) => GUIDE_END.has(e.type)) && last.url && tab.url !== last.url) last.events.push({ type: 'navigated', at: Date.now() });
+    const before = last?.events.some((e) => GUIDE_END.has(e.type)) ? guideAnswer(last, tab) : null;
     await clearGuide(tab.id);
     const id = crypto.randomUUID();
-    const rec = { id, frameId: loc.frameId, url: tab.url, at: Date.now(), events: [], paste: p.paste != null ? String(p.paste).slice(0, 500) : '', submit: p.submit !== false };
+    const rec = { id, netSeq: dbg.get(tab.id)?.netSeq || 0, frameId: loc.frameId, url: tab.url, at: Date.now(), events: [], locked: !!p.__save, paste: p.paste != null ? String(p.paste).slice(0, 500) : '', submit: p.submit !== false };
     guides.set(tab.id, rec);
     // how the page finds the element again after Lightning re-renders it
     const spec = { selector: p.selector, text: p.text, exact: p.exact, role: p.role, scope: p.scope, within: p.within, index: p.index, jsSteps: p.jsPath ? GuidedMode.parseJsPath(p.jsPath) : undefined };
     const shown = await callFrame(tab.id, loc.frameId, 'guideShow', {
       ...loc.params, spec, id, title: title.slice(0, 120), reason: String(p.reason || '').slice(0, 400),
       text: p.paste != null ? String(p.paste).slice(0, 500) : '', submit: p.submit !== false,
-      step: p.step != null ? String(p.step).slice(0, 12) : '', also, dim: p.dim !== false,
+      step: p.step != null ? String(p.step).slice(0, 12) : '', also, dim: p.dim !== false, locked: !!p.__save,
     }).catch((e) => { guides.delete(tab.id); throw e; });
     const now = await chrome.tabs.get(tab.id).catch(() => tab);
     rec.url = now.url;
@@ -2706,6 +3151,7 @@ const commands = {
       ...(p.paste != null ? { paste: shown.paste ? `Copy and ${p.submit !== false ? 'Paste & search' : 'Paste'} offered` : 'Copy offered (the element takes no typing)' } : {}),
       ...(skipped.length ? { notMarked: skipped } : {}),
     };
+    if (p.__save) return { ...out, locked: id, url: now.url, page: now.title, ...(before ? { before } : {}) }; // the server saves the picture, unlocks, then waits
     if (p.waitMs) return { ...out, ...(await waitGuide(tab.id, p.waitMs)) };
     return { ...out, next: 'browser_highlight action=wait (waitMs) tells you what the user did' };
   },
@@ -2779,6 +3225,7 @@ async function handle(method, params, reqId) {
   }
   const tab0 = await tabFor(params, { anySite: LEAVE_OK.has(method) });
   const tabId = tab0.id;
+  if (!/^(key|options|evaluate|snapshot|getText|screenshot|evidenceShot|console|network)$/.test(method)) listRead.delete(tabId);
   if (isGuided(lane0) && method === 'close') {
     const refusal = GuidedMode.guidedGate(method, params, lane0, { openedByClaude: S.controlled[tabId] === 'claude' });
     if (refusal) throw new GuidedOnly(refusal);
@@ -2822,7 +3269,7 @@ async function handle(method, params, reqId) {
   // (the caller gave up on it): it must not act on the page any more.
   const prev = runs.get(tabId);
   if (prev && !prev.cancelled) prev.cancelled = `superseded by ${method} after ${sec(Date.now() - prev.started)} while ${prev.step || 'starting'}`;
-  const run = { id: ++runSeq, reqId, method, step: 'starting', stepAt: Date.now(), started: Date.now(), cancelled: null };
+  const run = { id: ++runSeq, reqId, method, netSeq: dbg.get(tabId)?.netSeq || 0, step: 'starting', stepAt: Date.now(), started: Date.now(), cancelled: null, phases: {} };
   runs.set(tabId, run);
   const budget = Math.max(5000, (params.__budgetMs ? params.__budgetMs - 4000 : BUDGET[method] || (method === 'waitFor' ? Math.min(params.timeoutMs || 15_000, 120_000) + 10_000 : 55_000)));
   let watch;
@@ -2856,6 +3303,8 @@ async function handle(method, params, reqId) {
         throw new SiteBlocked(`${method} ran, but tab ${tabId} is now on ${now.url}, which is outside the allowed sites (${c.reason}); its content was not returned. Leave it with browser_navigate (action "back" or an allowed url) or browser_close.`);
       }
     }
+    // for the action log only: the server takes it off again (hub.js)
+    if (result && typeof result === 'object' && !Array.isArray(result)) { endPhase(run); result.__ms = { total: Date.now() - run.started, ...run.phases }; }
     return result;
   } catch (e) {
     if (e instanceof TabBlocked || e instanceof Cancelled || e instanceof SiteBlocked || e instanceof BriefRequired || e instanceof ApprovalNeeded || e instanceof PlanModeOnly || e instanceof GuidedOnly) throw e;

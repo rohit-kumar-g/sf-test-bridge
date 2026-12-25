@@ -47,11 +47,12 @@ export async function runDoctor(request, { checkCli = true } = {}) {
     if (st.sites?.defaultsVersion != null && st.sites?.currentDefaults != null && st.sites.defaultsVersion < st.sites.currentDefaults) {
       add('Site list defaults current', false, `saved lists use defaults v${st.sites.defaultsVersion}; v${st.sites.currentDefaults} is available`, 'Popup > Sites > "Show new defaults", review, Save.');
     }
+    if (st.debugger) add('Debugger (console, network, screenshots)', false, st.debugger, 'Turn the named extension off for this site (chrome://extensions > Details > Site access), or test in a separate browser profile.');
     if (st.lastTabId != null) {
       try {
         const w = await request('window', { tabId: st.lastTabId }, 8000);
         add('Window width', w.width >= MIN_WIDTH ? true : false, `${w.width}x${w.height}, zoom ${Math.round((w.zoom || 1) * 100)}%`,
-          `Make the window at least ${MIN_WIDTH}px wide (browser_window width: 1400), or Lightning hides actions and tabs in "More" menus.`);
+          `Make the window at least ${MIN_WIDTH}px wide (a Claude window: browser_window width: 1400; in your own window, widen it yourself), or Lightning hides actions and tabs in "More" menus.`);
       } catch { /* tab may be gone */ }
     } else {
       add('Window width', null, 'no tab in this session yet; checked once a tab is open');

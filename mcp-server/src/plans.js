@@ -124,7 +124,7 @@ export function validatePlan(p) {
     if (!c.steps.some(hasExpect)) {
       errors.push(`${who}: no step checks a result. A regression case needs at least one expect (toast, error, fieldError, text, textGone, url, outcome, current); without it, "passed" would only mean the clicks worked`);
     }
-    const created = c.steps.some((s) => s.save) || c.steps.some((s) => /^(Save|Finish|Submit)$/i.test(String(s.submit || '')));
+    const created = c.steps.some((s) => s.save) || c.steps.some((s) => /^(Save|Finish|Submit)$/i.test(String(s.submit || '')) && !s.expect?.error && !s.expect?.fieldError);
     if (created && !c.cleanup?.length) warnings.push(`${who}: creates records but has no cleanup steps; each run leaves its records in the org`);
     if (recordIds(c.steps).length && !c.steps.some((s) => s.save)) warnings.push(`${who}: has fixed record Ids; if the case should use fresh data each run, save the record (save: "x") and use {{x}}`);
   }
@@ -151,6 +151,7 @@ export function savePlan({ project = 'default', plan, title, description, eviden
   const vs = versionsIn(dir);
   const v = vs.length ? vs[vs.length - 1] : 1;
   const file = fileOf(dir, v);
+  const isNew = !vs.length;
   return withLock(file, () => {
     let p = readJson(file);
     if (p?.status === 'locked') throw new Error(`${plan} v${v} is locked (it is the baseline of its runs). To change it: ${NEXT.revise} plan=${plan} (starts v${v + 1}), then save`);
@@ -166,8 +167,30 @@ export function savePlan({ project = 'default', plan, title, description, eviden
     p.updatedAt = new Date().toISOString();
     writeJson(file, p);
     const { errors, warnings } = validatePlan(p);
-    return { plan: p.id, version: p.version, status: p.status, cases: p.cases.map((c) => `${c.caseId}: ${c.title} (${c.steps.length} steps${c.cleanup?.length ? `, ${c.cleanup.length} cleanup` : ''})`), toFixBeforeLock: errors, warnings, next: errors.length ? 'fix the cases listed in toFixBeforeLock, then lock' : `${NEXT.lock} plan=${p.id}` };
+    const like = isNew ? similarPlans(p) : [];
+    return { plan: p.id, project: p.project, version: p.version, status: p.status, ...(like.length ? { similarPlans: like, similarNote: `these plans already test much the same: prefer revising one (${NEXT.revise}) over keeping a second copy` } : {}), cases: p.cases.map((c) => `${c.caseId}: ${c.title} (${c.steps.length} steps${c.cleanup?.length ? `, ${c.cleanup.length} cleanup` : ''})`), toFixBeforeLock: errors, warnings, next: errors.length ? 'fix the cases listed in toFixBeforeLock, then lock' : `${NEXT.lock} plan=${p.id}` };
   });
+}
+
+// What a case does, without its data: page, fields, buttons and checks.
+const shapeOf = (p) => new Set((p.cases || []).flatMap((c) => c.steps || []).flatMap((s) => [
+  s.action === 'navigate' ? `nav ${String(s.url || '').replace(/^https?:\/\/[^/]+/, '').replace(/[?#].*$/, '').replace(/\b[a-zA-Z0-9]{15,18}\b/g, 'ID')}` : `${s.action} ${s.text || s.label || ''} ${s.submit || ''}`,
+  ...(s.fields || []).map((f) => `field ${f.label}`),
+  ...Object.keys(s.expect || {}).filter((k) => k !== 'timeoutMs').map((k) => `expect ${k}`),
+]).map((x) => x.toLowerCase().trim()));
+function similarPlans(p) {
+  const a = shapeOf(p);
+  return listPlans().filter((o) => o.project !== p.project || o.plan !== p.id).filter((o) => {
+    const b = shapeOf(loadPlan({ project: o.project, plan: o.plan }).data);
+    const both = [...a].filter((x) => b.has(x)).length;
+    return a.size && both / (a.size + b.size - both) >= 0.6;
+  }).slice(0, 5).map((o) => `${o.project}/${o.plan}: ${o.title} (${o.latest}, last run ${o.lastRun})`);
+}
+
+// The project of a plan named without one: its own if only one project has it.
+export function projectOf(plan) {
+  const has = listPlans().filter((p) => plan && p.plan === slug(plan, 60));
+  return has.length === 1 ? has[0].project : null;
 }
 
 export function lockPlan({ project = 'default', plan } = {}) {
@@ -199,43 +222,100 @@ export function revisePlan({ project = 'default', plan } = {}) {
 }
 
 // Promote evidence cases of an earlier (exploratory) run into ONE plan case:
-// their passed steps, in order. Failed attempts are left out. Lists record Ids
-// written into the steps, to turn into {{placeholders}} for fresh data.
-export function fromRun({ project = 'default', plan, run, cases, into = {}, planProject } = {}) {
+// their passed steps, in order. Failed attempts are left out. Made to replay:
+// it starts by opening the page the run started on, a record the run created
+// gets {{run}} in its name, and its Id becomes a saved {{record}}. Other record
+// Ids written into the steps are listed.
+const deepReplace = (v, from, to) => (typeof v === 'string' ? v.split(from).join(to) : Array.isArray(v) ? v.map((x) => deepReplace(x, from, to))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepReplace(x, from, to)])) : v);
+function makeReplayable(steps, source, startUrl) {
+  const changed = [];
+  let out = steps;
+  let n = 0;
+  source.forEach((s, i) => {
+    const name = /"([^"]{2,200})" was created/.exec((s.alerts || []).join(' '))?.[1];
+    if (!name) return;
+    if (JSON.stringify(out).includes(JSON.stringify(name).slice(1, -1)) && !name.includes('{{')) {
+      out = deepReplace(out, name, `${name} {{run}}`);
+      changed.push(`"${name}" is now "${name} {{run}}" (a new name each run)`);
+    }
+    const id = s.saved?.id;
+    const later = id && out.slice(i + 1).some((x) => JSON.stringify(x).includes(id.slice(0, 15)));
+    if (later && !out[i].save) {
+      const v = n++ ? `record${n}` : 'record';
+      out = out.map((x, j) => (j > i ? deepReplace(deepReplace(x, id, `{{${v}}}`), id.slice(0, 15), `{{${v}}}`) : j === i ? { ...x, save: v } : x));
+      changed.push(`the Id of the new ${s.saved.object} is now {{${v}}}`);
+    }
+  });
+  if (out[0].action !== 'navigate' && startUrl) {
+    out = [{ action: 'navigate', name: 'Open the start page', url: startUrl }, ...out];
+    changed.push(`starts by opening ${startUrl}`);
+  }
+  return { steps: out, changed };
+}
+// Several evidence cases that each check something become one plan case each,
+// unless `into` names the one case to make. lock: true locks the result.
+export function fromRun({ project = 'default', plan, run, cases, into = {}, planProject, title: planTitle, lock = false } = {}) {
   if (!run) throw new Error('run is required: the evidence run to take cases from (browser_evidence action=runs lists them)');
   const runDir = path.join(evidenceRoot(), slug(project), slug(run, 80));
   const r = readJson(path.join(runDir, 'run.json'));
   if (!r) throw new Error(`no evidence run "${run}" in project "${project}" (browser_evidence action=runs lists them)`);
+  // no plan id: named after the title, else the run (without its time)
+  plan ||= slug(planTitle || into.title || r.title || String(run).replace(/-\d{8}-\d{6}$/, ''), 40);
+  const old = versionsIn(dirOf(planProject || project, plan));
+  if (old.length && readJson(fileOf(dirOf(planProject || project, plan), old[old.length - 1]))?.status === 'locked') {
+    throw new Error(`plan "${plan}" exists and is locked; nothing was saved. Same test: keep it, it can be repeated with ${NEXT.run} plan=${plan}. Changed test: ${NEXT.revise} plan=${plan}, then this call again. Another test: use another plan id.`);
+  }
   const ids = cases?.length ? cases : r.cases;
-  const steps = [];
+  const planArgs = { project: planProject || project, plan, title: planTitle };
+  const finish = (saved, extra) => {
+    if (!lock) return { ...saved, ...extra };
+    if (saved.toFixBeforeLock.length) return { ...saved, ...extra, notLocked: 'fix the cases listed in toFixBeforeLock first' };
+    return { ...saved, ...extra, ...lockPlan({ project: planArgs.project, plan }) };
+  };
+  const checked = ids.filter((id) => readJson(path.join(runDir, id, 'case.json'))?.steps?.some((s) => s.status === 'passed' && hasExpect(s)));
+  if (!into.caseId && checked.length > 1) {
+    const parts = checked.map((id, i) => fromRun({ project, plan, run, cases: [id], planProject, title: planTitle, into: { caseId: `TC${String(i + 1).padStart(2, '0')}` } }));
+    const last = parts[parts.length - 1];
+    const of = (k) => parts.flatMap((p, i) => (p[k] ? [].concat(p[k]).map((x) => `TC${String(i + 1).padStart(2, '0')}: ${typeof x === 'string' ? x : JSON.stringify(x)}`) : []));
+    return finish(last, { ...(parts[0].similarPlans ? { similarPlans: parts[0].similarPlans, similarNote: parts[0].similarNote } : {}), promoted: { into: checked.map((id, i) => `TC${String(i + 1).padStart(2, '0')} from ${id}`) }, madeReplayable: of('madeReplayable') });
+  }
+  let steps = [];
+  const source = [];
+  let startUrl = null;
   const took = [];
   for (const id of ids) {
     const c = readJson(path.join(runDir, id, 'case.json'));
     if (!c) throw new Error(`run ${run} has no case "${id}"; its cases: ${r.cases.join(', ')}`);
     let n = 0;
+    if (!steps.length) startUrl = c.startUrl || null;
     for (const s of c.steps || []) {
       if (s.status !== 'passed' || !STEP_ACTION_NAMES.includes(s.action) || s.cleanup) continue;
       const params = Object.fromEntries(Object.entries(s.params || {}).filter(([k]) => k !== 'tabId' && !k.startsWith('__')));
-      steps.push({ action: s.action, ...(s.name ? { name: s.name } : {}), ...params, ...(s.expect ? { expect: s.expect } : {}), ...(s.expected ? { expected: s.expected } : {}) });
+      steps.push({ action: s.action, ...(s.name ? { name: s.name } : {}), ...(s.stepTitle ? { stepTitle: s.stepTitle } : {}), ...params, ...(s.expect ? { expect: s.expect } : {}), ...(s.expected ? { expected: s.expected } : {}) });
+      source.push(s);
       n++;
     }
     took.push(`${id}: ${n} passed step(s) of ${(c.steps || []).length}`);
   }
   if (!steps.length) throw new Error(`no passed steps in ${ids.join(', ')}: nothing to promote`);
+  const made = makeReplayable(steps, source, startUrl);
+  steps = made.steps;
   const caseId = into.caseId || `TC${String(Date.now()).slice(-4)}`;
   const title = into.title || (ids.length === 1 ? readJson(path.join(runDir, ids[0], 'case.json'))?.title : null) || `From ${run}`;
-  const saved = savePlan({ project: planProject || project, plan, cases: [{ caseId, title, purpose: into.purpose, steps, cleanup: into.cleanup }] });
+  const saved = savePlan({ ...planArgs, cases: [{ caseId, title, purpose: into.purpose, steps, cleanup: into.cleanup }] });
   const fixed = recordIds(steps);
-  return {
-    ...saved, promoted: { into: caseId, from: took },
+  return finish(saved, {
+    promoted: { into: caseId, from: took }, ...(made.changed.length ? { madeReplayable: made.changed } : {}),
+    ...(steps[0].action !== 'navigate' ? { noStartPage: 'the first step does not open a page: add a navigate step first, or the plan depends on the tab that happens to be open' } : {}),
     ...(fixed.length ? { fixedRecordIds: fixed, note: `These record Ids are written into the steps. For fresh data each run: add save: "name" to the step that creates the record and use {{name}} / {{name.url}} instead (${NEXT.save}). Keep an Id only for a record every run should use.` } : {}),
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
 // listing
 // ---------------------------------------------------------------------------
-const dirs = (p) => { try { return fs.readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return []; } };
+const dirs = (p) => { try { return fs.readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name); } catch { return []; } };
 
 // Runs of a plan (newest last), from the evidence store.
 export function planRuns(project, plan, { includeTrials = false } = {}) {

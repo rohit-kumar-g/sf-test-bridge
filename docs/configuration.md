@@ -9,7 +9,8 @@ All optional, set as environment variables for the MCP server (for example with 
 | Variable | Default | Purpose |
 |---|---|---|
 | `BROWSER_BRIDGE_PORT` | `17345` | Port between the MCP server and the extension. Set the same port in the extension popup |
-| `BROWSER_BRIDGE_CHARTER` | `~/.sf-test-bridge/charter.md` | Your instructions for AI agents (created from the default on first use) |
+| `BROWSER_BRIDGE_INSTRUCTIONS` | `instructions/` next to the charter file | Folder with your instructions for AI agents: `core.md`, `sf.md`, `plan.md`, `guided.md`, `free.md` |
+| `BROWSER_BRIDGE_CHARTER` | `~/.sf-test-bridge/charter.md` | A single instructions file that takes the place of all the defaults; used only if you edited it |
 | `BROWSER_BRIDGE_SESSION` | project folder name | Name of this session's lane (tab group "Claude · <name>") |
 | `BROWSER_BRIDGE_DASHBOARD_PORT` | `17380` | Evidence dashboard port |
 | `BROWSER_BRIDGE_EVIDENCE_DIR` | `~/.sf-test-bridge/evidence` (npm), `evidence/` (from source) | Where evidence is saved |

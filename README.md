@@ -142,7 +142,7 @@ Inside the repository, `.mcp.json` (Claude Code) and `.vscode/mcp.json` (VS Code
 ## Safety at a glance
 
 - **No credentials, ever.** The bridge never logs in, never types into password fields and blocks cookie access. It only works inside sessions you opened.
-- **Your rules first.** Every agent session must read your instructions (`~/.sf-test-bridge/charter.md`) before any browser tool works, and agree a **brief** with you before changing data.
+- **Your rules first.** Every agent session must read your instructions (one set for all modes plus one per mode, with your additions in `~/.sf-test-bridge/instructions/`) before any browser tool works, and agree a **brief** with you before changing data.
 - **Production is read-only** for agents until you allow writes for a set time. **Delete, Merge, Convert, Change Owner and mass updates** wait for your click in the popup, in any org.
 - **Allowed and blocked sites.** By default the agent works on record, list and app pages; Setup, builders and developer tools are blocked.
 - **Guided mode** refuses every click, keystroke and choice by the agent; only you can turn it off.
@@ -155,7 +155,7 @@ Full details: [Safety, privacy and allowed sites](docs/safety.md).
 
 Each person installs it on their own machine (steps above); nobody shares logins.
 
-- **Same rules for every agent.** Keep one `charter.md` in a team repo and point everyone at it: `claude mcp add --scope user -e BROWSER_BRIDGE_CHARTER=/path/to/team/charter.md browser -- npx -y sf-test-bridge`
+- **Same rules for every agent.** Keep an instructions folder in a team repo and point everyone at it: `claude mcp add --scope user -e BROWSER_BRIDGE_INSTRUCTIONS=/path/to/team/instructions browser -- npx -y sf-test-bridge`
 - **Central settings.** IT can set the site lists, block production writes and turn off setup reading through Chrome policy ([`extension/managed_schema.json`](extension/managed_schema.json)).
 - **Never share** `evidence/`, `logs/` or the debug log cache: they can contain customer data from the org.
 - **Updating:** `npx -y sf-test-bridge extension` again and reload the extension (from source: `git pull`, reload, restart your agent). `browser_doctor` warns when the extension and server versions differ.
