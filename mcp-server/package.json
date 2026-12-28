@@ -1,8 +1,8 @@
 {
   "name": "sf-test-bridge",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
-  "description": "MCP server that lets Claude Code (or any MCP client) test Salesforce in your own Chrome or Edge, with your existing logins, through the SF Test Bridge extension.",
+  "description": "Your AI agent tests Salesforce and other web apps in your own browser, with your login. The MCP server of SF Test Bridge.",
   "keywords": [
     "mcp",
     "model-context-protocol",

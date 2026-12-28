@@ -42,8 +42,8 @@ jobs:
           node -e "
             const m = require('./extension/manifest.json'), p = require('./mcp-server/package.json'), r = require('./package.json');
             if (m.manifest_version !== 3) throw new Error('manifest_version must be 3');
-            if (m.version !== p.version || r.version !== p.version) throw new Error('versions differ: extension ' + m.version + ', server ' + p.version + ', package ' + r.version);
-            console.log('version', p.version);
+            if (r.version !== p.version) throw new Error('versions differ: server ' + p.version + ', package ' + r.version);
+            console.log('server', p.version, 'extension', m.version);
           "
       - name: Test
         working-directory: mcp-server

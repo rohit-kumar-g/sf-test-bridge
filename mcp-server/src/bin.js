@@ -20,7 +20,7 @@ if (!cmd) {
 } else if (cmd === '--version' || cmd === '-v') {
   console.log(version());
 } else if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
-  console.log(`SF Test Bridge ${version()}: let Claude Code test Salesforce in your own Chrome or Edge.
+  console.log(`SF Test Bridge ${version()}: your AI agent tests Salesforce and other web apps in your own browser, with your login.
 
 Usage:
   sf-test-bridge                 run the MCP server (add it to Claude Code, see below)
@@ -45,7 +45,7 @@ Docs: https://github.com/rohit-kumar-g/sf-test-bridge`);
   fs.rmSync(dest, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.cpSync(src, dest, { recursive: true });
-  const v = version();
+  const v = JSON.parse(fs.readFileSync(path.join(src, 'manifest.json'), 'utf8')).version; // its own version, not the server's
   console.log(`Browser extension ${v} is in:\n  ${dest}\n`);
   if (had) {
     console.log(had === v ? 'It was already this version.' : `Updated from ${had}.`);

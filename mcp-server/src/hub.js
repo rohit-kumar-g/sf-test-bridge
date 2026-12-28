@@ -26,6 +26,9 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 
 export const EXTENSION_ID = process.env.BROWSER_BRIDGE_EXTENSION_ID || 'kokfnnhacmipalbbndbpnbhpfhilopef';
+export const EDGE_STORE_EXTENSION_ID = 'ekkcnajhdadlgmbnddghjpnjlcjfomio'; // assigned by Microsoft Edge Add-ons
+// A user who sets their own ID gets only that one.
+const EXTENSION_IDS = process.env.BROWSER_BRIDGE_EXTENSION_ID ? [EXTENSION_ID] : [EXTENSION_ID, EDGE_STORE_EXTENSION_ID];
 export const STATE_DIR = path.join(os.homedir(), '.sf-test-bridge');
 // Raw traffic log: <mcp-server>/logs/extension-raw-YYYY-MM-DD.log; installed from npm
 // (inside node_modules, which npx clears): ~/.sf-test-bridge/logs
@@ -97,7 +100,7 @@ export class Bridge extends EventEmitter {
     this.session = session;
     this.sessions = new Map(); // hub: session id -> { label, keep, ws (null = this process), since }
     this.token = token;
-    this.allowedOrigins = new Set([`chrome-extension://${EXTENSION_ID}`, ...allowedOrigins]);
+    this.allowedOrigins = new Set([...EXTENSION_IDS.map((id) => `chrome-extension://${id}`), ...allowedOrigins]);
     this.role = 'starting';
     this.seq = 0;
     this.pending = new Map(); // id -> {resolve, reject, timer} (own requests)

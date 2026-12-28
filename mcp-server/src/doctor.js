@@ -6,13 +6,19 @@ import { loadCharter } from './charter.js';
 
 export const SERVER_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
-// Plain-words comparison of the MCP server and extension versions.
+// The extension has its own version (store reviews take days, so it can't follow every
+// server release). This server works with every EXTENSION_LINE.x; raise it together with
+// the extension's minor version when the two need each other's changes.
+export const EXTENSION_LINE = '0.1';
+const SAME_AS_0_1 = ['0.7.1']; // the last extension that shared the server's number: same code as 0.1.0
+
+// Plain-words check that this extension works with this server.
 export function versionCheck(extVersion) {
   if (!extVersion) return { ok: false, server: SERVER_VERSION, extension: null, note: 'extension not connected' };
-  if (extVersion === SERVER_VERSION) return { ok: true, server: SERVER_VERSION, extension: extVersion };
+  if (extVersion.startsWith(`${EXTENSION_LINE}.`) || SAME_AS_0_1.includes(extVersion)) return { ok: true, server: SERVER_VERSION, extension: extVersion };
   return {
     ok: false, server: SERVER_VERSION, extension: extVersion,
-    note: `The browser extension (${extVersion}) and the MCP server (${SERVER_VERSION}) are different versions. Update both from the same release (installed from npm: run "npx -y sf-test-bridge extension"), then reload the extension (browser_reload_extension, or chrome://extensions > reload).`,
+    note: `The browser extension (${extVersion}) and the MCP server (${SERVER_VERSION}) do not belong together: this server needs extension ${EXTENSION_LINE}.x. Update both. Extension from Edge Add-ons: edge://extensions > Update. From npm: run "npx -y sf-test-bridge extension", then reload it (browser_reload_extension, or chrome://extensions > reload).`,
   };
 }
 
@@ -37,7 +43,7 @@ export async function runDoctor(request, { checkCli = true } = {}) {
     try { st = await request('status', { __waitMs: 0 }, 8000); } catch (e) { add('Extension status', false, e.message); }
   }
   const v = versionCheck(ext?.version);
-  if (ext) add('Versions match', v.ok, `MCP server ${v.server}, extension ${v.extension}`, v.note);
+  if (ext) add('Versions fit together', v.ok, `MCP server ${v.server}, extension ${v.extension}`, v.note);
 
   if (st) {
     add('Not paused', !st.paused, st.paused ? 'paused in the popup' : 'active', 'Resume Claude in the extension popup.');

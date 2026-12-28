@@ -1,8 +1,18 @@
 # Changelog
 
-All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The extension and the MCP server share one version number.
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions here are those of the npm package (the MCP server); since 0.7.2 the extension has its own version number.
 
 ## [Unreleased]
+
+## [0.7.2] - 2026-12-29
+
+### Added
+- The server accepts the extension from Microsoft Edge Add-ons, next to the one from npm.
+- Privacy policy of the extension (`PRIVACY.md`).
+
+### Changed
+- **The extension has its own version number, starting at 0.1.0** (same code as 0.7.1). The server works with every 0.1.x, so a server update no longer asks for a new extension.
+- New store name and descriptions: Salesforce first, other web apps too.
 
 ## [0.7.1] - 2026-12-26
 

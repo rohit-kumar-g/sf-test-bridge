@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks the npm package before it is published (npm publish runs it: prepublishOnly),
 // and in CI:
-// - one version everywhere: package.json, mcp-server/package.json, extension/manifest.json
+// - one version in package.json and mcp-server/package.json; the extension has its own, in the line the server accepts
 // - the same dependencies in both package.json files
 // - every packed file is tracked by git: nothing local (logs, evidence, org data) can slip in
 // - the files the package needs are there, and the test and work folders are not
@@ -18,9 +18,9 @@ const problems = [];
 const root = read('package.json');
 const server = read('mcp-server/package.json');
 const manifest = read('extension/manifest.json');
-if (!(root.version === server.version && server.version === manifest.version)) {
-  problems.push(`versions differ: package.json ${root.version}, mcp-server/package.json ${server.version}, extension/manifest.json ${manifest.version}`);
-}
+if (root.version !== server.version) problems.push(`versions differ: package.json ${root.version}, mcp-server/package.json ${server.version}`);
+const line = fs.readFileSync(path.join(ROOT, 'mcp-server/src/doctor.js'), 'utf8').match(/EXTENSION_LINE = '([^']+)'/)?.[1];
+if (!line || !manifest.version.startsWith(`${line}.`)) problems.push(`the server accepts extension ${line}.x, but extension/manifest.json is ${manifest.version}`);
 if (JSON.stringify(root.dependencies) !== JSON.stringify(server.dependencies)) {
   problems.push('dependencies differ between package.json and mcp-server/package.json');
 }

@@ -18,7 +18,7 @@ All optional, set as environment variables for the MCP server (for example with 
 | `BROWSER_BRIDGE_ACTION_LOG` | `~/.sf-test-bridge/actions.jsonl` | Action log file, or `off` |
 | `BROWSER_BRIDGE_RAW_LOG_DIR` | `~/.sf-test-bridge/logs` (npm), `mcp-server/logs/` (from source) | Raw traffic log folder |
 | `BROWSER_BRIDGE_EXTENSION_DIR` | `~/.sf-test-bridge/extension` | Where `npx sf-test-bridge extension` copies the extension |
-| `BROWSER_BRIDGE_EXTENSION_ID` | `kokfnnhacmipalbbndbpnbhpfhilopef` | Extension ID to accept, if you load the extension with your own key |
+| `BROWSER_BRIDGE_EXTENSION_ID` | the npm extension and the Edge Add-ons one | The only extension ID to accept, if you load the extension with your own key |
 
 If you run Chrome and Edge at the same time, the most recently connected one is used. `browser_status` with `use: "<id>"` switches.
 
